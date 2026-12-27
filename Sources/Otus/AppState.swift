@@ -655,7 +655,7 @@ final class AppState {
     return status == .trashed || status == .merged
   }
 
-  // MARK: - Cursor Mirror & Proposals
+  // MARK: - Mirror & Proposals
 
   func revealMirrorFolder() {
     guard let url = lastMirrorExportURL else { return }
@@ -670,7 +670,7 @@ final class AppState {
     }
 
     let panel = NSOpenPanel()
-    panel.title = "Export Cursor Mirror Workspace"
+    panel.title = "Export Mirror Workspace"
     panel.message = "Choose a folder for the read-only Markdown mirror, graph index, rules, and prompts."
     panel.prompt = "Export Mirror"
     panel.canChooseFiles = false
@@ -689,7 +689,7 @@ final class AppState {
 
     isExportingMirror = true
     showExportMirrorSheet = false
-    syncProgress = SyncProgress(phase: "Exporting Cursor mirror…")
+    syncProgress = SyncProgress(phase: "Exporting mirror…")
 
     Task { [weak self] in
       guard let self else { return }
@@ -739,8 +739,8 @@ final class AppState {
     }
 
     let panel = NSOpenPanel()
-    panel.title = "Import Cursor Proposals JSON"
-    panel.message = "Pick proposals.json generated inside your Cursor mirror workspace."
+    panel.title = "Import Proposals JSON"
+    panel.message = "Pick proposals.json generated inside your exported mirror workspace."
     panel.prompt = "Import"
     panel.canChooseFiles = true
     panel.canChooseDirectories = false
@@ -935,7 +935,7 @@ final class AppState {
             noteTitle: sourceTitle,
             noteObjectType: sourceType,
             status: .merged,
-            detail: "Merged into \"\(targetTitle)\" (from Cursor proposal)",
+            detail: "Merged into \"\(targetTitle)\" (from proposal)",
             targetNoteId: targetId,
             decidedDay: today
           )
