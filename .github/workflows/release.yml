@@ -82,7 +82,9 @@ jobs:
               PRERELEASE="false"
             fi
           else
-            RAW_VERSION="$(printf '%s' "${INPUT_VERSION:-}" | tr -d '[:space:]')"
+            RAW_VERSION="${INPUT_VERSION:-}"
+            RAW_VERSION="${RAW_VERSION#"${RAW_VERSION%%[![:space:]]*}"}"
+            RAW_VERSION="${RAW_VERSION%"${RAW_VERSION##*[![:space:]]}"}"
             RAW_VERSION="${RAW_VERSION#v}"
             if [[ -n "$RAW_VERSION" ]]; then
               if [[ ! "$RAW_VERSION" =~ $SEMVER_RE ]]; then
@@ -146,9 +148,20 @@ jobs:
             echo "::error::GitHub Release '$TAG' already exists. Choose a higher bump or explicit version."
             exit 1
           fi
-          if [[ "$EVENT_NAME" == "workflow_dispatch" ]] && git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
-            echo "::error::Tag '$TAG' already exists on origin. Choose a higher bump or explicit version."
-            exit 1
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            rc=0
+            git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null || rc=$?
+            case "$rc" in
+              0)
+                echo "::error::Tag '$TAG' already exists on origin. Choose a higher bump or explicit version."
+                exit 1
+                ;;
+              2) ;;
+              *)
+                echo "::error::Failed to check whether tag '$TAG' exists on origin (git ls-remote exited $rc)."
+                exit "$rc"
+                ;;
+            esac
           fi
 
       - name: Run tests
@@ -179,6 +192,7 @@ jobs:
       - name: Package styled DMG and SHA-256 checksum
         env:
           ARCHIVE: ${{ steps.version.outputs.archive }}
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
           set -euo pipefail
           DMG_PATH="dist/${ARCHIVE}" ./scripts/create-dmg.sh
