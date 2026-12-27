@@ -37,6 +37,23 @@ mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 
 cp "$BINARY" "$MACOS_DIR/$APP_NAME"
 cp "$ROOT/Resources/Info.plist" "$APP_DIR/Contents/Info.plist"
+
+if [[ -n "${APP_VERSION:-}" ]]; then
+  if [[ ! "$APP_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+    echo "error: APP_VERSION '$APP_VERSION' must match MAJOR.MINOR.PATCH (optional -prerelease suffix)." >&2
+    exit 1
+  fi
+  /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $APP_VERSION" "$APP_DIR/Contents/Info.plist"
+fi
+
+if [[ -n "${BUILD_NUMBER:-}" ]]; then
+  if [[ ! "$BUILD_NUMBER" =~ ^[0-9]+(\.[0-9]+)*$ ]]; then
+    echo "error: BUILD_NUMBER '$BUILD_NUMBER' must be numeric (dot-separated integers allowed)." >&2
+    exit 1
+  fi
+  /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUMBER" "$APP_DIR/Contents/Info.plist"
+fi
+
 if [[ -f "$ROOT/Resources/AppIcon.icns" ]]; then
   cp "$ROOT/Resources/AppIcon.icns" "$RESOURCES_DIR/AppIcon.icns"
 fi

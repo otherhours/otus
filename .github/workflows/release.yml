@@ -6,6 +6,20 @@ on:
       - "v*"
   workflow_dispatch:
     inputs:
+      bump:
+        description: "Version bump from latest stable v* tag (ignored when version is set)"
+        required: false
+        default: "patch"
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+      version:
+        description: "Explicit version override, e.g. 0.3.0 or 0.3.0-beta.1 (overrides bump)"
+        required: false
+        default: ""
+        type: string
       dry_run:
         description: "Build, test, and upload artifacts only (skip publishing GitHub Release)"
         required: false
@@ -33,6 +47,8 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
 
       - name: Print toolchain versions
         run: |
@@ -41,16 +57,17 @@ jobs:
           xcodebuild -version
           swift --version
 
-      - name: Resolve and verify release version
+      - name: Resolve release version
         id: version
         env:
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
+          INPUT_BUMP: ${{ inputs.bump }}
+          INPUT_VERSION: ${{ inputs.version }}
           INPUT_PRERELEASE: ${{ inputs.prerelease }}
         run: |
           set -euo pipefail
-          PLIST_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Resources/Info.plist)"
-          PLIST_BUILD="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' Resources/Info.plist)"
+          SEMVER_RE='^([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z.-]+)?$'
 
           if [[ "$EVENT_NAME" == "push" ]]; then
             TAG="$REF_NAME"
@@ -58,19 +75,45 @@ jobs:
               echo "::error::Tag '$TAG' must match vMAJOR.MINOR.PATCH (optional -prerelease suffix)."
               exit 1
             fi
-            TAG_VERSION="${BASH_REMATCH[1]}"
-            if [[ "$TAG_VERSION" != "$PLIST_VERSION" ]]; then
-              echo "::error::Tag version '$TAG_VERSION' does not match CFBundleShortVersionString '$PLIST_VERSION' in Resources/Info.plist."
-              exit 1
-            fi
-            VERSION="$TAG_VERSION"
+            VERSION="${BASH_REMATCH[1]}"
             if [[ "$VERSION" == *-* ]]; then
               PRERELEASE="true"
             else
               PRERELEASE="false"
             fi
           else
-            VERSION="$PLIST_VERSION"
+            RAW_VERSION="$(printf '%s' "${INPUT_VERSION:-}" | tr -d '[:space:]')"
+            RAW_VERSION="${RAW_VERSION#v}"
+            if [[ -n "$RAW_VERSION" ]]; then
+              if [[ ! "$RAW_VERSION" =~ $SEMVER_RE ]]; then
+                echo "::error::Version '$RAW_VERSION' must match MAJOR.MINOR.PATCH (optional -prerelease suffix)."
+                exit 1
+              fi
+              VERSION="$RAW_VERSION"
+            else
+              LATEST_TAG="$(git tag --list 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 || true)"
+              LATEST_VERSION="${LATEST_TAG#v}"
+              LATEST_VERSION="${LATEST_VERSION:-0.0.0}"
+              if [[ ! "$LATEST_VERSION" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]]; then
+                echo "::error::Could not parse latest stable tag '$LATEST_TAG'."
+                exit 1
+              fi
+              MAJOR="${BASH_REMATCH[1]}"
+              MINOR="${BASH_REMATCH[2]}"
+              PATCH="${BASH_REMATCH[3]}"
+              BUMP="${INPUT_BUMP:-patch}"
+              case "$BUMP" in
+                patch) PATCH=$((PATCH + 1)) ;;
+                minor) MINOR=$((MINOR + 1)); PATCH=0 ;;
+                major) MAJOR=$((MAJOR + 1)); MINOR=0; PATCH=0 ;;
+                *)
+                  echo "::error::Unsupported bump '$BUMP' (expected patch, minor, or major)."
+                  exit 1
+                  ;;
+              esac
+              VERSION="${MAJOR}.${MINOR}.${PATCH}"
+              echo "Computed next version from ${LATEST_TAG:-<none>} with bump=${BUMP}: ${VERSION}"
+            fi
             TAG="v${VERSION}"
             if [[ "$INPUT_PRERELEASE" == "true" || "$VERSION" == *-* ]]; then
               PRERELEASE="true"
@@ -79,25 +122,32 @@ jobs:
             fi
           fi
 
+          BUILD_NUMBER="$(git rev-list --count HEAD)"
+
           {
             echo "version=$VERSION"
-            echo "build=$PLIST_BUILD"
+            echo "build=$BUILD_NUMBER"
             echo "tag=$TAG"
             echo "prerelease=$PRERELEASE"
             echo "archive=Otus-${VERSION}-arm64.dmg"
           } >> "$GITHUB_OUTPUT"
 
-          echo "Resolved release: tag=$TAG version=$VERSION build=$PLIST_BUILD prerelease=$PRERELEASE"
+          echo "Resolved release: tag=$TAG version=$VERSION build=$BUILD_NUMBER prerelease=$PRERELEASE"
 
       - name: Guard against overwriting an existing release
         if: github.event_name == 'push' || !inputs.dry_run
         env:
           GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
           TAG: ${{ steps.version.outputs.tag }}
         run: |
           set -euo pipefail
           if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "::error::GitHub Release '$TAG' already exists. Bump the version and push a new tag instead."
+            echo "::error::GitHub Release '$TAG' already exists. Choose a higher bump or explicit version."
+            exit 1
+          fi
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]] && git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+            echo "::error::Tag '$TAG' already exists on origin. Choose a higher bump or explicit version."
             exit 1
           fi
 
@@ -105,10 +155,24 @@ jobs:
         run: swift test
 
       - name: Build release app bundle
+        env:
+          APP_VERSION: ${{ steps.version.outputs.version }}
+          BUILD_NUMBER: ${{ steps.version.outputs.build }}
         run: ./scripts/build.sh
 
-      - name: Verify ad-hoc signature and entitlements
+      - name: Verify ad-hoc signature, entitlements, and version
+        env:
+          EXPECTED_VERSION: ${{ steps.version.outputs.version }}
+          EXPECTED_BUILD: ${{ steps.version.outputs.build }}
         run: |
+          set -euo pipefail
+          ACTUAL_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' dist/Otus.app/Contents/Info.plist)"
+          ACTUAL_BUILD="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' dist/Otus.app/Contents/Info.plist)"
+          echo "Bundle version: $ACTUAL_VERSION ($ACTUAL_BUILD)"
+          if [[ "$ACTUAL_VERSION" != "$EXPECTED_VERSION" || "$ACTUAL_BUILD" != "$EXPECTED_BUILD" ]]; then
+            echo "::error::Stamped bundle version '$ACTUAL_VERSION ($ACTUAL_BUILD)' does not match expected '$EXPECTED_VERSION ($EXPECTED_BUILD)'."
+            exit 1
+          fi
           codesign --verify --deep --strict --verbose=2 dist/Otus.app
           codesign -d --entitlements - dist/Otus.app
 
