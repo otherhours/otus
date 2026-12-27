@@ -7,15 +7,21 @@ set -euo pipefail
 # Env overrides:
 #   APP_PATH   (default: dist/Otus.app)
 #   DMG_PATH   (default: dist/Otus-${VERSION}-arm64.dmg)
-#   VERSION    (default: CFBundleShortVersionString in Resources/Info.plist)
+#   VERSION    (default: CFBundleShortVersionString in APP_PATH/Contents/Info.plist, else Resources/Info.plist)
 #   VOL_NAME   (default: Otus)
 #   SKIP_FINDER=1  Skip AppleScript Finder styling (headless fallback only)
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="Otus"
-VERSION="${VERSION:-$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$ROOT/Resources/Info.plist")}"
 DIST_DIR="$ROOT/dist"
 APP_PATH="${APP_PATH:-$DIST_DIR/$APP_NAME.app}"
+if [[ -z "${VERSION:-}" ]]; then
+  if [[ -f "$APP_PATH/Contents/Info.plist" ]]; then
+    VERSION="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP_PATH/Contents/Info.plist")"
+  else
+    VERSION="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$ROOT/Resources/Info.plist")"
+  fi
+fi
 DMG_PATH="${DMG_PATH:-$DIST_DIR/${APP_NAME}-${VERSION}-arm64.dmg}"
 VOL_NAME="${VOL_NAME:-$APP_NAME}"
 BG_SRC="$ROOT/scripts/dmg/background.tiff"
