@@ -1,0 +1,184 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Build, test, and upload artifacts only (skip publishing GitHub Release)"
+        required: false
+        default: true
+        type: boolean
+      prerelease:
+        description: "Mark manual release as prerelease (ignored on tag push)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build, Package & Release (macOS 26 arm64)
+    runs-on: macos-26
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Print toolchain versions
+        run: |
+          sw_vers
+          uname -m
+          xcodebuild -version
+          swift --version
+
+      - name: Resolve and verify release version
+        id: version
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          PLIST_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Resources/Info.plist)"
+          PLIST_BUILD="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' Resources/Info.plist)"
+
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            TAG="$REF_NAME"
+            if [[ ! "$TAG" =~ ^v([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$ ]]; then
+              echo "::error::Tag '$TAG' must match vMAJOR.MINOR.PATCH (optional -prerelease suffix)."
+              exit 1
+            fi
+            TAG_VERSION="${BASH_REMATCH[1]}"
+            if [[ "$TAG_VERSION" != "$PLIST_VERSION" ]]; then
+              echo "::error::Tag version '$TAG_VERSION' does not match CFBundleShortVersionString '$PLIST_VERSION' in Resources/Info.plist."
+              exit 1
+            fi
+            VERSION="$TAG_VERSION"
+            if [[ "$VERSION" == *-* ]]; then
+              PRERELEASE="true"
+            else
+              PRERELEASE="false"
+            fi
+          else
+            VERSION="$PLIST_VERSION"
+            TAG="v${VERSION}"
+            if [[ "$INPUT_PRERELEASE" == "true" || "$VERSION" == *-* ]]; then
+              PRERELEASE="true"
+            else
+              PRERELEASE="false"
+            fi
+          fi
+
+          {
+            echo "version=$VERSION"
+            echo "build=$PLIST_BUILD"
+            echo "tag=$TAG"
+            echo "prerelease=$PRERELEASE"
+            echo "archive=Otus-${VERSION}-arm64.zip"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Resolved release: tag=$TAG version=$VERSION build=$PLIST_BUILD prerelease=$PRERELEASE"
+
+      - name: Guard against overwriting an existing release
+        if: github.event_name == 'push' || !inputs.dry_run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::error::GitHub Release '$TAG' already exists. Bump the version and push a new tag instead."
+            exit 1
+          fi
+
+      - name: Run tests
+        run: swift test
+
+      - name: Build release app bundle
+        run: ./scripts/build.sh
+
+      - name: Verify ad-hoc signature and entitlements
+        run: |
+          codesign --verify --deep --strict --verbose=2 dist/Otus.app
+          codesign -d --entitlements - dist/Otus.app
+
+      - name: Package zip archive and SHA-256 checksum
+        env:
+          ARCHIVE: ${{ steps.version.outputs.archive }}
+        run: |
+          set -euo pipefail
+          ditto -c -k --sequesterRsrc --keepParent dist/Otus.app "dist/${ARCHIVE}"
+          (
+            cd dist
+            shasum -a 256 "$ARCHIVE" > "${ARCHIVE}.sha256"
+            cat "${ARCHIVE}.sha256"
+          )
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Otus-${{ steps.version.outputs.version }}-arm64
+          path: |
+            dist/${{ steps.version.outputs.archive }}
+            dist/${{ steps.version.outputs.archive }}.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' || !inputs.dry_run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          TAG: ${{ steps.version.outputs.tag }}
+          VERSION: ${{ steps.version.outputs.version }}
+          ARCHIVE: ${{ steps.version.outputs.archive }}
+          PRERELEASE: ${{ steps.version.outputs.prerelease }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          CHECKSUM="$(awk '{print $1}' "dist/${ARCHIVE}.sha256")"
+          NOTES="$(cat <<EOF
+          ### Install (macOS 26+, Apple Silicon)
+
+          Download \`${ARCHIVE}\`, unzip it, and drag \`Otus.app\` into \`/Applications\`.
+
+          This build is **ad-hoc signed** (not notarized with an Apple Developer ID). On first launch, macOS Gatekeeper may block it:
+
+          - Run \`xattr -cr /Applications/Otus.app\`, **or**
+          - Open **System Settings → Privacy & Security** and click **Open Anyway**.
+
+          **SHA-256 (\`${ARCHIVE}\`):** \`${CHECKSUM}\`
+          EOF
+          )"
+
+          ARGS=(
+            "$TAG"
+            "dist/${ARCHIVE}"
+            "dist/${ARCHIVE}.sha256"
+            --title "Otus ${VERSION}"
+            --notes "$NOTES"
+            --generate-notes
+          )
+
+          if [[ "$EVENT_NAME" == "push" ]]; then
+            ARGS+=(--verify-tag)
+          else
+            ARGS+=(--target "$TARGET_SHA")
+          fi
+
+          if [[ "$PRERELEASE" == "true" ]]; then
+            ARGS+=(--prerelease)
+          fi
+
+          gh release create "${ARGS[@]}"
