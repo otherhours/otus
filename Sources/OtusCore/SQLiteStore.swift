@@ -145,7 +145,7 @@ public final class SQLiteStore {
       updated_at TEXT NOT NULL
     );
 
-    -- Pending Capacities Changes (Trash or Merge-Append + Trash pair)
+    -- Pending Capacities Changes (Trash, Merge-Append + Trash pair, Append Section, Create Hub)
     CREATE TABLE IF NOT EXISTS pending_actions (
       id TEXT PRIMARY KEY,
       kind TEXT NOT NULL,
@@ -156,6 +156,7 @@ public final class SQLiteStore {
       target_note_id TEXT,
       target_title TEXT,
       target_object_type TEXT,
+      target_structure_id TEXT,
       append_markdown TEXT NOT NULL DEFAULT '',
       created_day TEXT NOT NULL,
       status TEXT NOT NULL,
@@ -164,9 +165,47 @@ public final class SQLiteStore {
     );
 
     CREATE INDEX IF NOT EXISTS idx_pending_status ON pending_actions(status, created_day DESC);
+
+    -- Cursor Proposals Staging Inbox
+    CREATE TABLE IF NOT EXISTS cursor_proposals (
+      id TEXT PRIMARY KEY,
+      batch_id TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      title TEXT NOT NULL,
+      rationale TEXT NOT NULL DEFAULT '',
+      source_note_id TEXT,
+      source_note_title TEXT,
+      target_note_id TEXT,
+      target_note_title TEXT,
+      target_structure_id TEXT,
+      target_object_type TEXT,
+      markdown TEXT NOT NULL DEFAULT '',
+      include_trash INTEGER NOT NULL DEFAULT 0,
+      base_last_updated_iso TEXT,
+      evidence_json TEXT NOT NULL DEFAULT '[]',
+      warnings_json TEXT NOT NULL DEFAULT '[]',
+      validation_error TEXT,
+      status TEXT NOT NULL DEFAULT 'pending',
+      created_day TEXT NOT NULL,
+      reviewed_day TEXT,
+      source_file_name TEXT,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_proposals_status ON cursor_proposals(status, created_day DESC);
     """)
 
-    try setMeta(key: "schema_version", value: "4")
+    var hasTargetStructureId = false
+    try queryEach("PRAGMA table_info(pending_actions);") { stmt in
+      if textCol(stmt, 1) == "target_structure_id" {
+        hasTargetStructureId = true
+      }
+    }
+    if !hasTargetStructureId {
+      try exec("ALTER TABLE pending_actions ADD COLUMN target_structure_id TEXT;")
+    }
+
+    try setMeta(key: "schema_version", value: "5")
   }
 
   // MARK: - Capacities Local Mirror
@@ -585,13 +624,13 @@ public final class SQLiteStore {
     }
   }
 
-  // MARK: - Pending Changes (Merge & Trash Queue)
+  // MARK: - Pending Changes (Merge, Append Section, Create Hub & Trash Queue)
 
   public func loadPendingActions() throws -> [PendingAction] {
     let sql = """
     SELECT id, kind, pair_group_id, source_note_id, source_title, source_object_type,
            target_note_id, target_title, target_object_type, append_markdown,
-           created_day, status, synced_day, last_error
+           created_day, status, synced_day, last_error, target_structure_id
     FROM pending_actions
     ORDER BY created_day DESC, rowid DESC;
     """
@@ -613,7 +652,8 @@ public final class SQLiteStore {
         createdDay: textCol(stmt, 10).flatMap(CalendarDay.init(isoString:)) ?? .today(),
         status: status,
         syncedDay: textCol(stmt, 12).flatMap(CalendarDay.init(isoString:)),
-        lastError: textCol(stmt, 13)
+        lastError: textCol(stmt, 13),
+        targetStructureId: textCol(stmt, 14)
       ))
     }
     return list
@@ -624,13 +664,14 @@ public final class SQLiteStore {
     INSERT INTO pending_actions (
       id, kind, pair_group_id, source_note_id, source_title, source_object_type,
       target_note_id, target_title, target_object_type, append_markdown,
-      created_day, status, synced_day, last_error
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      created_day, status, synced_day, last_error, target_structure_id
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       append_markdown = excluded.append_markdown,
       status = excluded.status,
       synced_day = excluded.synced_day,
-      last_error = excluded.last_error;
+      last_error = excluded.last_error,
+      target_structure_id = excluded.target_structure_id;
     """
     try execute(sql, bindings: [
       .text(action.id),
@@ -647,6 +688,7 @@ public final class SQLiteStore {
       .text(action.status.rawValue),
       .optionalText(action.syncedDay?.isoString),
       .optionalText(action.lastError),
+      .optionalText(action.targetStructureId),
     ])
   }
 
@@ -679,6 +721,187 @@ public final class SQLiteStore {
     )
   }
 
+  // MARK: - Cursor Proposals Staging Inbox
+
+  public func loadProposals() throws -> [ProposalRecord] {
+    let sql = """
+    SELECT id, batch_id, kind, title, rationale,
+           source_note_id, source_note_title, target_note_id, target_note_title,
+           target_structure_id, target_object_type, markdown, include_trash,
+           base_last_updated_iso, evidence_json, warnings_json, validation_error,
+           status, created_day, reviewed_day, source_file_name
+    FROM cursor_proposals
+    ORDER BY created_day DESC, rowid DESC;
+    """
+    var list: [ProposalRecord] = []
+    try queryEach(sql) { stmt in
+      let kind = ProposalKind(rawValue: textCol(stmt, 2) ?? "") ?? .rework
+      let status = ProposalStatus(rawValue: textCol(stmt, 17) ?? "") ?? .pending
+      let evidence = decodeJSON([ProposalEvidence].self, from: textCol(stmt, 14), fallback: [])
+      let warnings = decodeStringArray(textCol(stmt, 15))
+      list.append(ProposalRecord(
+        id: textCol(stmt, 0) ?? UUID().uuidString,
+        batchId: textCol(stmt, 1) ?? "",
+        kind: kind,
+        title: textCol(stmt, 3) ?? "",
+        rationale: textCol(stmt, 4) ?? "",
+        sourceNoteId: textCol(stmt, 5),
+        sourceNoteTitle: textCol(stmt, 6),
+        targetNoteId: textCol(stmt, 7),
+        targetNoteTitle: textCol(stmt, 8),
+        targetStructureId: textCol(stmt, 9),
+        targetObjectType: textCol(stmt, 10),
+        markdown: textCol(stmt, 11) ?? "",
+        includeTrash: sqlite3_column_int(stmt, 12) != 0,
+        baseLastUpdatedISO: textCol(stmt, 13),
+        evidence: evidence,
+        warnings: warnings,
+        validationError: textCol(stmt, 16),
+        status: status,
+        createdDay: textCol(stmt, 18).flatMap(CalendarDay.init(isoString:)) ?? .today(),
+        reviewedDay: textCol(stmt, 19).flatMap(CalendarDay.init(isoString:)),
+        sourceFileName: textCol(stmt, 20)
+      ))
+    }
+    return list
+  }
+
+  public func saveProposal(_ proposal: ProposalRecord) throws {
+    let nowISO = ISO8601DateFormatter().string(from: Date())
+    try upsertProposal(proposal, updatedAtISO: nowISO)
+  }
+
+  public func saveProposals(_ proposals: [ProposalRecord]) throws {
+    guard !proposals.isEmpty else { return }
+    let nowISO = ISO8601DateFormatter().string(from: Date())
+    try exec("BEGIN TRANSACTION;")
+    do {
+      for proposal in proposals {
+        try upsertProposal(proposal, updatedAtISO: nowISO)
+      }
+      try exec("COMMIT;")
+    } catch {
+      try? exec("ROLLBACK;")
+      throw error
+    }
+  }
+
+  private func upsertProposal(_ proposal: ProposalRecord, updatedAtISO: String) throws {
+    let evidenceJSON = encodeJSON(proposal.evidence, fallback: "[]")
+    let warningsJSON = encodeJSON(proposal.warnings, fallback: "[]")
+    let sql = """
+    INSERT INTO cursor_proposals (
+      id, batch_id, kind, title, rationale,
+      source_note_id, source_note_title, target_note_id, target_note_title,
+      target_structure_id, target_object_type, markdown, include_trash,
+      base_last_updated_iso, evidence_json, warnings_json, validation_error,
+      status, created_day, reviewed_day, source_file_name, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      batch_id = excluded.batch_id,
+      kind = excluded.kind,
+      title = excluded.title,
+      rationale = excluded.rationale,
+      source_note_id = excluded.source_note_id,
+      source_note_title = excluded.source_note_title,
+      target_note_id = excluded.target_note_id,
+      target_note_title = excluded.target_note_title,
+      target_structure_id = excluded.target_structure_id,
+      target_object_type = excluded.target_object_type,
+      markdown = excluded.markdown,
+      include_trash = excluded.include_trash,
+      base_last_updated_iso = excluded.base_last_updated_iso,
+      evidence_json = excluded.evidence_json,
+      warnings_json = excluded.warnings_json,
+      validation_error = excluded.validation_error,
+      status = excluded.status,
+      created_day = excluded.created_day,
+      reviewed_day = excluded.reviewed_day,
+      source_file_name = excluded.source_file_name,
+      updated_at = excluded.updated_at;
+    """
+    try execute(sql, bindings: [
+      .text(proposal.id),
+      .text(proposal.batchId),
+      .text(proposal.kind.rawValue),
+      .text(proposal.title),
+      .text(proposal.rationale),
+      .optionalText(proposal.sourceNoteId),
+      .optionalText(proposal.sourceNoteTitle),
+      .optionalText(proposal.targetNoteId),
+      .optionalText(proposal.targetNoteTitle),
+      .optionalText(proposal.targetStructureId),
+      .optionalText(proposal.targetObjectType),
+      .text(proposal.markdown),
+      .int(proposal.includeTrash ? 1 : 0),
+      .optionalText(proposal.baseLastUpdatedISO),
+      .text(evidenceJSON),
+      .text(warningsJSON),
+      .optionalText(proposal.validationError),
+      .text(proposal.status.rawValue),
+      .text(proposal.createdDay.isoString),
+      .optionalText(proposal.reviewedDay?.isoString),
+      .optionalText(proposal.sourceFileName),
+      .text(updatedAtISO),
+    ])
+  }
+
+  public func updateProposalStatus(id: String, status: ProposalStatus, reviewedDay: CalendarDay?) throws {
+    try execute(
+      "UPDATE cursor_proposals SET status = ?, reviewed_day = ?, updated_at = ? WHERE id = ?;",
+      bindings: [
+        .text(status.rawValue),
+        .optionalText(reviewedDay?.isoString),
+        .text(ISO8601DateFormatter().string(from: Date())),
+        .text(id),
+      ]
+    )
+  }
+
+  /// Atomically approves a pending proposal, enqueues its pending sync actions, and optionally records a decision.
+  public func approveProposalTransaction(
+    proposalId: String,
+    reviewedDay: CalendarDay,
+    pendingActions: [PendingAction],
+    decision: NoteDecision?
+  ) throws {
+    try exec("BEGIN TRANSACTION;")
+    do {
+      var currentStatus: String? = nil
+      try queryEach(
+        "SELECT status FROM cursor_proposals WHERE id = ? LIMIT 1;",
+        bindings: [.text(proposalId)]
+      ) { stmt in
+        currentStatus = textCol(stmt, 0)
+      }
+      guard let currentStatus else {
+        throw StorageError.executeFailed("Proposal not found: \(proposalId)")
+      }
+      guard currentStatus == ProposalStatus.pending.rawValue else {
+        throw StorageError.executeFailed("Proposal is no longer pending (current status: \(currentStatus)).")
+      }
+      for action in pendingActions {
+        try savePendingAction(action)
+      }
+      if let decision {
+        try saveDecision(decision)
+      }
+      try updateProposalStatus(id: proposalId, status: .approved, reviewedDay: reviewedDay)
+      try exec("COMMIT;")
+    } catch {
+      try? exec("ROLLBACK;")
+      throw error
+    }
+  }
+
+  public func deleteProposal(id: String) throws {
+    try execute("DELETE FROM cursor_proposals WHERE id = ?;", bindings: [.text(id)])
+  }
+
+  public func deleteProposals(status: ProposalStatus) throws {
+    try execute("DELETE FROM cursor_proposals WHERE status = ?;", bindings: [.text(status.rawValue)])
+  }
+
   // MARK: - Low-Level SQLite Helpers
 
   private enum Binding {
@@ -688,12 +911,20 @@ public final class SQLiteStore {
     case optionalInt(Int64?)
   }
 
-  private func decodeStringArray(_ raw: String?) -> [String] {
+  private func decodeJSON<T: Decodable>(_ type: T.Type, from raw: String?, fallback: T) -> T {
     guard let raw, let data = raw.data(using: .utf8),
-          let decoded = try? JSONDecoder().decode([String].self, from: data) else {
-      return []
+          let decoded = try? JSONDecoder().decode(T.self, from: data) else {
+      return fallback
     }
     return decoded
+  }
+
+  private func encodeJSON<T: Encodable>(_ value: T, fallback: String) -> String {
+    (try? String(data: JSONEncoder().encode(value), encoding: .utf8)) ?? fallback
+  }
+
+  private func decodeStringArray(_ raw: String?) -> [String] {
+    decodeJSON([String].self, from: raw, fallback: [])
   }
 
   private func setMeta(key: String, value: String) throws {

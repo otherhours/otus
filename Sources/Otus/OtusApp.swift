@@ -26,10 +26,24 @@ struct OtusApp: App {
         .disabled(!appState.hasSavedToken || appState.isSyncingIndex)
 
         Button("Sync Pending Changes to Capacities") {
-          appState.syncPendingToCapacities()
+          appState.showSyncConfirmation = true
         }
         .keyboardShortcut("s", modifiers: [.command, .shift])
         .disabled(appState.pendingGroups.isEmpty || appState.isSyncingPending)
+
+        Divider()
+
+        Button("Export Cursor Mirror…") {
+          appState.showExportMirrorSheet = true
+        }
+        .keyboardShortcut("e", modifiers: [.command, .shift])
+        .disabled(appState.notes.isEmpty)
+
+        Button("Import Proposals JSON…") {
+          appState.importProposalsJSON()
+        }
+        .keyboardShortcut("i", modifiers: [.command, .shift])
+        .disabled(appState.notes.isEmpty)
 
         Divider()
 
@@ -49,10 +63,12 @@ struct OtusApp: App {
       CommandMenu("Navigate") {
         Button("Queue") { appState.selectedSection = .queue }
           .keyboardShortcut("1", modifiers: [.command])
-        Button("Pending") { appState.selectedSection = .pending }
+        Button("Proposals") { appState.selectedSection = .proposals }
           .keyboardShortcut("2", modifiers: [.command])
-        Button("Done") { appState.selectedSection = .done }
+        Button("Pending") { appState.selectedSection = .pending }
           .keyboardShortcut("3", modifiers: [.command])
+        Button("Done") { appState.selectedSection = .done }
+          .keyboardShortcut("4", modifiers: [.command])
 
         Divider()
 

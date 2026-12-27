@@ -5,7 +5,6 @@ struct PendingChangesView: View {
   @Bindable var state: AppState
   @State private var selectedTab: PendingTab = .pending
   @State private var expandedGroupIds: Set<String> = []
-  @State private var confirmSync: Bool = false
   @Namespace private var tabNS
 
   enum PendingTab: String, CaseIterable, Identifiable {
@@ -57,7 +56,7 @@ struct PendingChangesView: View {
               tint: OtusPalette.mossFill,
               disabled: state.isSyncingPending
             ) {
-              confirmSync = true
+              state.showSyncConfirmation = true
             }
 
             if state.vaultSource?.kind != .capacitiesAPI {
@@ -86,56 +85,61 @@ struct PendingChangesView: View {
       .frame(maxWidth: 960, alignment: .leading)
       .frame(maxWidth: .infinity)
     }
-    .alert("Sync \(state.pendingGroups.count) change\(state.pendingGroups.count == 1 ? "" : "s") to Capacities?", isPresented: $confirmSync) {
-      Button("Cancel", role: .cancel) {}
-      Button("Sync Now") {
-        state.syncPendingToCapacities()
-      }
-    } message: {
-      let mergeCount = state.pendingGroups.filter(\.isMerge).count
-      let trashOnly = state.pendingGroups.count - mergeCount
-      Text(
-        mergeCount > 0
-          ? "\(mergeCount) merge\(mergeCount == 1 ? "" : "s") will append text to the target note first, then move the old note to recoverable Capacities Trash. \(trashOnly) standalone note\(trashOnly == 1 ? "" : "s") will move to recoverable Trash."
-          : "\(trashOnly) note\(trashOnly == 1 ? "" : "s") will move to recoverable Capacities Trash."
-      )
-    }
   }
 
   private func groupCard(_ group: PendingActionGroup) -> some View {
     let isExpanded = expandedGroupIds.contains(group.id)
-    let badgeFG = group.isMerge ? OtusPalette.mossText : OtusPalette.rustText
-    let badgeBG = group.isMerge ? OtusPalette.mossSoft : OtusPalette.rustSoft
+    let hasPairedTrash = group.actions.contains(where: { $0.kind == .trash })
+    let style = badgeStyle(for: group.kind, hasPairedTrash: hasPairedTrash)
 
     return VStack(alignment: .leading, spacing: 10) {
       HStack(spacing: 10) {
         HStack(spacing: 5) {
-          Image(systemName: group.isMerge ? "arrow.triangle.merge" : "trash")
+          Image(systemName: style.icon)
             .font(.system(size: 11.5, weight: .semibold))
-          Text(group.isMerge ? "Merge + Trash" : "Move to Trash")
+          Text(style.label)
             .font(OtusType.metaStrong)
         }
-        .foregroundStyle(badgeFG)
+        .foregroundStyle(style.fg)
         .padding(.horizontal, 9)
         .padding(.vertical, 3.5)
-        .background(Capsule().fill(badgeBG))
+        .background(Capsule().fill(style.bg))
 
         VStack(alignment: .leading, spacing: 2) {
-          if group.isMerge, let target = group.targetTitle {
-            Text("\"\(group.sourceTitle)\"  →  \"\(target)\"")
+          switch group.kind {
+          case .mergeAppend:
+            Text("\"\(group.sourceTitle)\"  →  \"\(group.targetTitle ?? "Target")\"")
               .font(OtusType.rowTitle)
               .lineLimit(1)
-            Text("Appends content to \(group.targetObjectType ?? "note"), then moves source to Trash.")
+            Text(
+              hasPairedTrash
+                ? "Appends content to \(group.targetObjectType ?? "note"), then moves source to Trash."
+                : "Appends content to \(group.targetObjectType ?? "note") and keeps the source note."
+            )
+            .font(OtusType.meta)
+            .foregroundStyle(OtusPalette.mutedText)
+          case .appendSection:
+            Text(group.targetTitle ?? group.sourceTitle)
+              .font(OtusType.rowTitle)
+              .lineLimit(1)
+            Text("Appends Markdown section to \(group.targetObjectType ?? "note").")
               .font(OtusType.meta)
               .foregroundStyle(OtusPalette.mutedText)
-          } else {
+          case .createHub:
+            Text(group.targetTitle ?? group.sourceTitle)
+              .font(OtusType.rowTitle)
+              .lineLimit(1)
+            Text("Creates a new \(group.targetObjectType ?? "Page") object in Capacities.")
+              .font(OtusType.meta)
+              .foregroundStyle(OtusPalette.mutedText)
+          case .trash:
             Text(group.sourceTitle)
               .font(OtusType.rowTitle)
               .lineLimit(1)
           }
         }
 
-        OtusTypeChip(objectType: group.sourceObjectType)
+        OtusTypeChip(objectType: group.kind == .appendSection || group.kind == .createHub ? (group.targetObjectType ?? group.sourceObjectType) : group.sourceObjectType)
 
         Spacer()
 
@@ -143,7 +147,7 @@ struct PendingChangesView: View {
           .font(OtusType.meta)
           .foregroundStyle(OtusPalette.mutedText)
 
-        if group.isMerge && !group.appendMarkdown.isEmpty {
+        if !group.appendMarkdown.isEmpty {
           Button(isExpanded ? "Hide" : "Preview") {
             if isExpanded {
               expandedGroupIds.remove(group.id)
@@ -196,6 +200,42 @@ struct PendingChangesView: View {
     .padding(15)
     .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(OtusPalette.elevatedSurface))
     .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(OtusPalette.hairline, lineWidth: 0.75))
+  }
+
+  private func badgeStyle(
+    for kind: PendingActionKind,
+    hasPairedTrash: Bool
+  ) -> (label: String, icon: String, fg: Color, bg: Color) {
+    switch kind {
+    case .mergeAppend:
+      return (
+        hasPairedTrash ? "Merge + Trash" : "Merge Append",
+        "arrow.triangle.merge",
+        OtusPalette.mossText,
+        OtusPalette.mossSoft
+      )
+    case .appendSection:
+      return (
+        "Append Section",
+        "text.append",
+        OtusPalette.indigoText,
+        OtusPalette.indigoSoft
+      )
+    case .createHub:
+      return (
+        "Create Hub",
+        "doc.badge.plus",
+        OtusPalette.ochreText,
+        OtusPalette.ochreSoft
+      )
+    case .trash:
+      return (
+        "Move to Trash",
+        "trash",
+        OtusPalette.rustText,
+        OtusPalette.rustSoft
+      )
+    }
   }
 
   private var emptyState: some View {

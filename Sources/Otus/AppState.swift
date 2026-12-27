@@ -7,6 +7,7 @@ import OtusCore
 
 enum OtusSection: String, CaseIterable, Identifiable {
   case queue
+  case proposals
   case pending
   case done
 
@@ -15,6 +16,7 @@ enum OtusSection: String, CaseIterable, Identifiable {
   var title: String {
     switch self {
     case .queue: return "Queue"
+    case .proposals: return "Proposals"
     case .pending: return "Pending"
     case .done: return "Done"
     }
@@ -23,6 +25,7 @@ enum OtusSection: String, CaseIterable, Identifiable {
   var icon: String {
     switch self {
     case .queue: return "tray"
+    case .proposals: return "sparkles"
     case .pending: return "arrow.triangle.2.circlepath"
     case .done: return "checkmark.circle"
     }
@@ -48,6 +51,8 @@ final class AppState {
   var showSidebar: Bool = true
   var showShortcutsSheet: Bool = false
   var showConnectSheet: Bool = false
+  var showExportMirrorSheet: Bool = false
+  var showSyncConfirmation: Bool = false
 
   // Capacities Connection & Sync State
   var hasSavedToken: Bool = false
@@ -55,6 +60,7 @@ final class AppState {
   var isSyncingIndex: Bool = false
   var isSyncingPending: Bool = false
   var isWarmingCache: Bool = false
+  var isExportingMirror: Bool = false
   var syncProgress: SyncProgress? = nil
   var hydratingNoteIds: Set<String> = []
 
@@ -62,14 +68,18 @@ final class AppState {
   var vaultSource: VaultSource? = nil
   var notes: [VaultNote] = []
   var notesById: [String: VaultNote] = [:]
+  var structures: [CapacitiesStructure] = []
   var duplicates: [DuplicatePair] = []
+  var lastMirrorExportResult: MirrorExportResult? = nil
+  var lastMirrorExportURL: URL? = nil
 
-  // Queue, Decisions & Pending Sync Actions
+  // Queue, Decisions, Proposals & Pending Sync Actions
   let dailyGoal: Int = 10
   var selectedFilter: QueueFilter = .all
   var decisions: [String: NoteDecision] = [:]
   var skippedIds: Set<String> = []
   var allActions: [PendingAction] = []
+  var proposals: [ProposalRecord] = []
   var queue: [QueueCandidate] = []
   var filterCounts: [QueueFilter: Int] = [:]
   var sessionReviewedCount: Int = 0
@@ -115,6 +125,81 @@ final class AppState {
     PendingSyncEngine.groupActions(syncedActions)
   }
 
+  var syncConfirmationMessage: String {
+    var mergeWithTrash = 0
+    var mergeAppendOnly = 0
+    var appendCount = 0
+    var createHubCount = 0
+    var trashOnlyCount = 0
+
+    for group in pendingGroups {
+      switch group.kind {
+      case .mergeAppend:
+        if group.actions.contains(where: { $0.kind == .trash }) {
+          mergeWithTrash += 1
+        } else {
+          mergeAppendOnly += 1
+        }
+      case .appendSection:
+        appendCount += 1
+      case .createHub:
+        createHubCount += 1
+      case .trash:
+        trashOnlyCount += 1
+      }
+    }
+
+    var parts: [String] = []
+    if createHubCount > 0 {
+      parts.append("\(createHubCount) new hub page\(createHubCount == 1 ? "" : "s") will be created")
+    }
+    if appendCount > 0 {
+      parts.append("\(appendCount) section\(appendCount == 1 ? "" : "s") will be appended to existing notes")
+    }
+    if mergeAppendOnly > 0 {
+      parts.append("\(mergeAppendOnly) merge\(mergeAppendOnly == 1 ? "" : "s") will append text without trashing the source")
+    }
+    if mergeWithTrash > 0 {
+      parts.append("\(mergeWithTrash) merge\(mergeWithTrash == 1 ? "" : "s") will append text first, then move the old note to recoverable Capacities Trash")
+    }
+    if trashOnlyCount > 0 {
+      parts.append("\(trashOnlyCount) standalone note\(trashOnlyCount == 1 ? "" : "s") will move to recoverable Capacities Trash")
+    }
+    return parts.isEmpty ? "No pending changes to sync." : parts.joined(separator: ". ") + "."
+  }
+
+  var pendingProposals: [ProposalRecord] {
+    proposals.filter { $0.status == .pending }
+  }
+
+  var reviewedProposals: [ProposalRecord] {
+    proposals.filter { $0.status == .approved || $0.status == .skipped }
+  }
+
+  var rejectedProposals: [ProposalRecord] {
+    proposals.filter { $0.status == .rejected }
+  }
+
+  var pendingProposalCount: Int {
+    pendingProposals.count
+  }
+
+  private var effectiveStructures: [CapacitiesStructure] {
+    if !structures.isEmpty { return structures }
+    var seen = Set<String>()
+    var derived: [CapacitiesStructure] = []
+    for note in notes {
+      guard let structureId = note.structureId, !structureId.isEmpty else { continue }
+      guard seen.insert(structureId).inserted else { continue }
+      derived.append(CapacitiesStructure(
+        id: structureId,
+        title: note.objectType,
+        pluralName: note.objectType
+      ))
+    }
+    return derived
+  }
+
   var currentCandidate: QueueCandidate? {
     queue.first
   }
@@ -148,6 +233,7 @@ final class AppState {
     do {
       decisions = try store.loadDecisions()
       allActions = try store.loadPendingActions()
+      proposals = try store.loadProposals()
       rebuildQueue()
     } catch {
       showToast("Database error: \(error.localizedDescription)", warning: true)
@@ -157,6 +243,7 @@ final class AppState {
   func loadFromLocalSQLiteCache() {
     do {
       connectedSpace = try store.loadSpace()
+      structures = try store.loadStructures()
       let cached = try store.loadCachedNotes()
       guard let space = connectedSpace, !cached.isEmpty else {
         return
@@ -508,18 +595,458 @@ final class AppState {
 
   func discardPendingGroup(_ group: PendingActionGroup) {
     do {
+      let proposalIds = Set(group.actions.compactMap { Self.proposalId(from: $0.id) })
       for action in group.actions {
         try store.deletePendingAction(id: action.id)
       }
-      // Also restore the decision so the note goes cleanly back to Queue
-      if let d = decisions[group.sourceNoteId], d.status == .trashed || d.status == .merged {
+      // Only restore the decision when this group actually trashes the source note,
+      // so discarding a merge-without-trash, appendSection, or createHub never wipes
+      // an unrelated decision.
+      let restoresDecision = group.kind == .trash
+        || group.actions.contains(where: { $0.kind == .trash })
+      var didRestore = false
+      if restoresDecision,
+         let d = decisions[group.sourceNoteId],
+         d.status == .trashed || d.status == .merged {
         try store.deleteDecision(noteId: group.sourceNoteId)
+        didRestore = true
       }
+
+      var didResetProposal = false
+      if !proposalIds.isEmpty {
+        let remainingPending = try store.loadPendingActions().filter { $0.status == .pending }
+        for pid in proposalIds {
+          let stillHasPending = remainingPending.contains { Self.proposalId(from: $0.id) == pid }
+          if !stillHasPending {
+            try store.updateProposalStatus(id: pid, status: .pending, reviewedDay: nil)
+            didResetProposal = true
+          }
+        }
+      }
+
       reloadState()
-      showToast("Cancelled change and returned note to Queue")
+      if didRestore {
+        showToast("Cancelled change and returned note to Queue")
+      } else if didResetProposal {
+        showToast("Removed pending change and returned proposal to Review")
+      } else {
+        showToast("Removed pending change.")
+      }
     } catch {
       showToast(error.localizedDescription, warning: true)
     }
+  }
+
+  private static func proposalId(from actionId: String) -> String? {
+    guard actionId.hasPrefix("proposal-") else { return nil }
+    let rest = actionId.dropFirst("proposal-".count)
+    for suffix in ["-append", "-hub", "-merge", "-trash"] {
+      if rest.hasSuffix(suffix) {
+        let base = String(rest.dropLast(suffix.count))
+        return base.isEmpty ? nil : base
+      }
+    }
+    return nil
+  }
+
+  private func isNoteTrashedOrMerged(_ noteId: String) -> Bool {
+    let status = decisions[noteId]?.status
+      ?? decisions.first(where: { $0.key.caseInsensitiveCompare(noteId) == .orderedSame })?.value.status
+    return status == .trashed || status == .merged
+  }
+
+  // MARK: - Cursor Mirror & Proposals
+
+  func revealMirrorFolder() {
+    guard let url = lastMirrorExportURL else { return }
+    NSWorkspace.shared.open(url)
+  }
+
+  func exportCursorMirror(options: MirrorExportOptions) {
+    guard !isExportingMirror else { return }
+    guard !notes.isEmpty else {
+      showToast("Load notes or connect Capacities before exporting a mirror.", warning: true)
+      return
+    }
+
+    let panel = NSOpenPanel()
+    panel.title = "Export Cursor Mirror Workspace"
+    panel.message = "Choose a folder for the read-only Markdown mirror, graph index, rules, and prompts."
+    panel.prompt = "Export Mirror"
+    panel.canChooseFiles = false
+    panel.canChooseDirectories = true
+    panel.canCreateDirectories = true
+    panel.allowsMultipleSelection = false
+
+    guard panel.runModal() == .OK, let folderURL = panel.url else { return }
+
+    let snapshotNotes = notes
+    let snapshotStructures = effectiveStructures
+    let snapshotDuplicates = duplicates
+    let snapshotDecisions = decisions
+    let snapshotSpace = connectedSpace
+    let today = CalendarDay.today()
+
+    isExportingMirror = true
+    showExportMirrorSheet = false
+    syncProgress = SyncProgress(phase: "Exporting Cursor mirror…")
+
+    Task { [weak self] in
+      guard let self else { return }
+      let result: Result<MirrorExportResult, Error> = await Task.detached(priority: .userInitiated) {
+        let scoped = folderURL.startAccessingSecurityScopedResource()
+        defer { if scoped { folderURL.stopAccessingSecurityScopedResource() } }
+        do {
+          let exported = try MirrorExporter.exportMirror(
+            notes: snapshotNotes,
+            structures: snapshotStructures,
+            duplicates: snapshotDuplicates,
+            decisions: snapshotDecisions,
+            space: snapshotSpace,
+            options: options,
+            to: folderURL,
+            today: today
+          )
+          return .success(exported)
+        } catch {
+          return .failure(error)
+        }
+      }.value
+
+      self.isExportingMirror = false
+      self.syncProgress = nil
+      switch result {
+      case .success(let exported):
+        self.lastMirrorExportResult = exported
+        self.lastMirrorExportURL = exported.outputURL
+        let folderName = exported.outputURL.lastPathComponent
+        self.showToast(
+          "Exported \(exported.exportedNoteCount.formatted()) notes to \(folderName)",
+          actionLabel: "Reveal"
+        ) {
+          NSWorkspace.shared.open(exported.outputURL)
+        }
+      case .failure(let error):
+        self.showToast("Mirror export failed: \(error.localizedDescription)", warning: true)
+      }
+    }
+  }
+
+  func importProposalsJSON() {
+    guard !notes.isEmpty else {
+      showToast("Load notes or connect Capacities before importing proposals.", warning: true)
+      return
+    }
+
+    let panel = NSOpenPanel()
+    panel.title = "Import Cursor Proposals JSON"
+    panel.message = "Pick proposals.json generated inside your Cursor mirror workspace."
+    panel.prompt = "Import"
+    panel.canChooseFiles = true
+    panel.canChooseDirectories = false
+    panel.allowsMultipleSelection = false
+    panel.allowedContentTypes = [.json]
+    panel.directoryURL = lastMirrorExportURL?.appendingPathComponent("proposals")
+
+    guard panel.runModal() == .OK, let fileURL = panel.url else { return }
+
+    let scoped = fileURL.startAccessingSecurityScopedResource()
+    defer { if scoped { fileURL.stopAccessingSecurityScopedResource() } }
+
+    do {
+      let existingIds = Set(proposals.map(\.id))
+      let report = try ProposalImporter.importProposals(
+        from: fileURL,
+        notes: notes,
+        structures: effectiveStructures,
+        decisions: decisions,
+        existingIds: existingIds,
+        today: .today()
+      )
+      if !report.imported.isEmpty {
+        try store.saveProposals(report.imported)
+      }
+      proposals = try store.loadProposals()
+      selectedSection = .proposals
+
+      var parts: [String] = []
+      let validCount = report.imported.filter { $0.validationError == nil }.count
+      parts.append("Imported \(validCount) proposal\(validCount == 1 ? "" : "s")")
+      if report.warningCount > 0 {
+        parts.append("\(report.warningCount) warning\(report.warningCount == 1 ? "" : "s")")
+      }
+      if report.rejectedCount > 0 {
+        parts.append("\(report.rejectedCount) rejected")
+      }
+      if report.skippedDuplicateCount > 0 {
+        parts.append("\(report.skippedDuplicateCount) duplicate\(report.skippedDuplicateCount == 1 ? "" : "s") skipped")
+      }
+      let hasWarning = report.rejectedCount > 0 && validCount == 0
+      showToast(parts.joined(separator: " · "), warning: hasWarning)
+    } catch {
+      showToast("Import failed: \(error.localizedDescription)", warning: true)
+    }
+  }
+
+  func approveProposal(_ proposal: ProposalRecord, includeTrash: Bool? = nil) {
+    guard proposal.status == .pending else {
+      showToast("This proposal has already been reviewed.", warning: true)
+      return
+    }
+    guard proposal.validationError == nil else {
+      showToast("Cannot approve a proposal with a validation error.", warning: true)
+      return
+    }
+    let today = CalendarDay.today()
+
+    do {
+      switch proposal.kind {
+      case .appendSection:
+        guard let targetId = proposal.targetNoteId, !targetId.isEmpty else {
+          showToast("Append proposal is missing a target note.", warning: true)
+          return
+        }
+        if isNoteTrashedOrMerged(targetId) {
+          showToast("Target note is already trashed or merged in Otus.", warning: true)
+          return
+        }
+        if let sourceId = proposal.sourceNoteId, !sourceId.isEmpty, isNoteTrashedOrMerged(sourceId) {
+          showToast("Source note is already trashed or merged in Otus.", warning: true)
+          return
+        }
+        let targetNote = notesById[targetId]
+        let sourceNote = proposal.sourceNoteId.flatMap { notesById[$0] }
+        let targetType = targetNote?.objectType ?? proposal.targetObjectType ?? "Page"
+        let action = PendingAction(
+          id: "proposal-\(proposal.id)-append",
+          kind: .appendSection,
+          sourceNoteId: proposal.sourceNoteId ?? targetId,
+          sourceTitle: proposal.sourceNoteTitle ?? sourceNote?.title ?? proposal.targetNoteTitle ?? targetNote?.title ?? proposal.title,
+          sourceObjectType: sourceNote?.objectType ?? targetType,
+          targetNoteId: targetId,
+          targetTitle: proposal.targetNoteTitle ?? targetNote?.title ?? proposal.title,
+          targetObjectType: targetType,
+          appendMarkdown: proposal.markdown,
+          createdDay: today
+        )
+        try store.approveProposalTransaction(
+          proposalId: proposal.id,
+          reviewedDay: today,
+          pendingActions: [action],
+          decision: nil
+        )
+        reloadState()
+        showToast(
+          "Queued append to \"\(shortTitle(action.targetTitle ?? proposal.title))\"",
+          actionLabel: "Pending"
+        ) { [weak self] in
+          self?.selectedSection = .pending
+        }
+
+      case .createHub:
+        guard let structureId = proposal.targetStructureId, !structureId.isEmpty else {
+          showToast("Hub proposal is missing a target structure.", warning: true)
+          return
+        }
+        let objectType = proposal.targetObjectType ?? "Page"
+        let action = PendingAction(
+          id: "proposal-\(proposal.id)-hub",
+          kind: .createHub,
+          sourceNoteId: proposal.id,
+          sourceTitle: proposal.title,
+          sourceObjectType: objectType,
+          targetNoteId: nil,
+          targetTitle: proposal.title,
+          targetObjectType: objectType,
+          appendMarkdown: proposal.markdown,
+          createdDay: today,
+          targetStructureId: structureId
+        )
+        try store.approveProposalTransaction(
+          proposalId: proposal.id,
+          reviewedDay: today,
+          pendingActions: [action],
+          decision: nil
+        )
+        reloadState()
+        showToast(
+          "Queued new hub \"\(shortTitle(proposal.title))\"",
+          actionLabel: "Pending"
+        ) { [weak self] in
+          self?.selectedSection = .pending
+        }
+
+      case .mergeAppend:
+        guard let sourceId = proposal.sourceNoteId, !sourceId.isEmpty,
+              let targetId = proposal.targetNoteId, !targetId.isEmpty else {
+          showToast("Merge proposal needs both a source and target note.", warning: true)
+          return
+        }
+        if isNoteTrashedOrMerged(sourceId) {
+          showToast("Source note is already trashed or merged in Otus.", warning: true)
+          return
+        }
+        if isNoteTrashedOrMerged(targetId) {
+          showToast("Target note is already trashed or merged in Otus.", warning: true)
+          return
+        }
+        let shouldTrash = includeTrash ?? proposal.includeTrash
+        let sourceNote = notesById[sourceId]
+        let targetNote = notesById[targetId]
+        let sourceTitle = proposal.sourceNoteTitle ?? sourceNote?.title ?? proposal.title
+        let sourceType = sourceNote?.objectType ?? proposal.targetObjectType ?? "Page"
+        let targetTitle = proposal.targetNoteTitle ?? targetNote?.title ?? targetId
+        let targetType = targetNote?.objectType ?? proposal.targetObjectType ?? "Page"
+        let pairId = UUID().uuidString
+
+        let mergeAction = PendingAction(
+          id: "proposal-\(proposal.id)-merge",
+          kind: .mergeAppend,
+          pairGroupId: pairId,
+          sourceNoteId: sourceId,
+          sourceTitle: sourceTitle,
+          sourceObjectType: sourceType,
+          targetNoteId: targetId,
+          targetTitle: targetTitle,
+          targetObjectType: targetType,
+          appendMarkdown: proposal.markdown,
+          createdDay: today
+        )
+        var pendingActions = [mergeAction]
+        var decision: NoteDecision? = nil
+
+        if shouldTrash {
+          let trashAction = PendingAction(
+            id: "proposal-\(proposal.id)-trash",
+            kind: .trash,
+            pairGroupId: pairId,
+            sourceNoteId: sourceId,
+            sourceTitle: sourceTitle,
+            sourceObjectType: sourceType,
+            targetNoteId: targetId,
+            targetTitle: targetTitle,
+            targetObjectType: targetType,
+            createdDay: today
+          )
+          pendingActions.append(trashAction)
+
+          decision = NoteDecision(
+            noteId: sourceId,
+            noteTitle: sourceTitle,
+            noteObjectType: sourceType,
+            status: .merged,
+            detail: "Merged into \"\(targetTitle)\" (from Cursor proposal)",
+            targetNoteId: targetId,
+            decidedDay: today
+          )
+        }
+
+        try store.approveProposalTransaction(
+          proposalId: proposal.id,
+          reviewedDay: today,
+          pendingActions: pendingActions,
+          decision: decision
+        )
+        reloadState()
+        let toastMsg = shouldTrash
+          ? "Queued merge + Trash into \"\(shortTitle(targetTitle))\""
+          : "Queued merge append into \"\(shortTitle(targetTitle))\""
+        showToast(toastMsg, actionLabel: "Pending") { [weak self] in
+          self?.selectedSection = .pending
+        }
+
+      case .rework:
+        guard let noteId = proposal.sourceNoteId ?? proposal.targetNoteId, !noteId.isEmpty else {
+          showToast("Rework proposal is missing a note ID.", warning: true)
+          return
+        }
+        if isNoteTrashedOrMerged(noteId) {
+          showToast("Note is already trashed or merged in Otus.", warning: true)
+          return
+        }
+        let note = notesById[noteId]
+        let noteTitle = note?.title ?? proposal.sourceNoteTitle ?? proposal.targetNoteTitle ?? proposal.title
+        let noteType = note?.objectType ?? proposal.targetObjectType ?? "Page"
+        let trimmedRationale = proposal.rationale.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedMarkdown = proposal.markdown.trimmingCharacters(in: .whitespacesAndNewlines)
+        let detail: String
+        if trimmedMarkdown.isEmpty {
+          detail = trimmedRationale.isEmpty ? proposal.title : trimmedRationale
+        } else {
+          let preview = trimmedMarkdown.count > 400
+            ? String(trimmedMarkdown.prefix(399)) + "…"
+            : trimmedMarkdown
+          detail = trimmedRationale.isEmpty ? preview : "\(trimmedRationale)\n\n\(preview)"
+        }
+        let decision = NoteDecision(
+          noteId: noteId,
+          noteTitle: noteTitle,
+          noteObjectType: noteType,
+          status: .rework,
+          detail: detail,
+          decidedDay: today
+        )
+        try store.approveProposalTransaction(
+          proposalId: proposal.id,
+          reviewedDay: today,
+          pendingActions: [],
+          decision: decision
+        )
+        reloadState()
+        showToast("Moved \"\(shortTitle(noteTitle))\" to Needs Rework", actionLabel: "Done") { [weak self] in
+          self?.selectedSection = .done
+        }
+      }
+    } catch {
+      reloadState()
+      showToast(error.localizedDescription, warning: true)
+    }
+  }
+
+  func skipProposal(_ proposal: ProposalRecord) {
+    do {
+      try store.updateProposalStatus(id: proposal.id, status: .skipped, reviewedDay: .today())
+      proposals = try store.loadProposals()
+      showToast("Skipped proposal")
+    } catch {
+      showToast(error.localizedDescription, warning: true)
+    }
+  }
+
+  func clearProposals(status: ProposalStatus) {
+    do {
+      try store.deleteProposals(status: status)
+      proposals = try store.loadProposals()
+      showToast("Cleared \(status.label.lowercased()) proposals")
+    } catch {
+      showToast(error.localizedDescription, warning: true)
+    }
+  }
+
+  func canOpenInCapacities(noteId: String) -> Bool {
+    guard let spaceId = vaultSource?.spaceId ?? connectedSpace?.id,
+          !spaceId.isEmpty,
+          UUID(uuidString: noteId) != nil else {
+      return false
+    }
+    return true
+  }
+
+  func openNoteInCapacities(noteId: String) {
+    if let note = notesById[noteId] {
+      openInCapacities(note)
+      return
+    }
+    if let spaceId = vaultSource?.spaceId ?? connectedSpace?.id,
+       !spaceId.isEmpty,
+       UUID(uuidString: noteId) != nil,
+       let deepURL = URL(string: "capacities://\(spaceId)/\(noteId)") {
+      NSWorkspace.shared.open(deepURL)
+      return
+    }
+    NSPasteboard.general.clearContents()
+    NSPasteboard.general.setString(noteId, forType: .string)
+    showToast("Copied note ID — search in Capacities to open it")
   }
 
   // MARK: - Undo
@@ -580,6 +1107,7 @@ final class AppState {
       vaultSource = nil
       notes = []
       notesById = [:]
+      structures = []
       duplicates = []
       queue = []
       filterCounts = [:]
@@ -658,7 +1186,12 @@ final class AppState {
       self.loadFromLocalSQLiteCache()
 
       if report.failedItems.isEmpty {
-        self.showToast("Synced changes to Capacities")
+        let createdHub = pending.contains { $0.kind == .createHub }
+        self.showToast(
+          createdHub
+            ? "Synced changes to Capacities — run ⌘R to index new hub pages"
+            : "Synced changes to Capacities"
+        )
       } else if report.syncedIds.isEmpty {
         self.showToast("Sync failed: \(report.failedItems[0].reason)", warning: true)
       } else {
@@ -808,10 +1341,22 @@ final class AppState {
   }
 
   func loadSampleVault() {
+    warmCacheTask?.cancel()
+    warmCacheTask = nil
+    isWarmingCache = false
+    connectedSpace = nil
+    undoStack.removeAll()
+    hydratingNoteIds.removeAll()
+    lastMirrorExportResult = nil
+    lastMirrorExportURL = nil
+    nextGoalThreshold = dailyGoal
+    showSessionCompleteCard = false
+
     let sample = SampleVault.make()
     vaultSource = sample.source
     notes = sample.notes
     notesById = Dictionary(uniqueKeysWithValues: sample.notes.map { ($0.id, $0) })
+    structures = []
     duplicates = sample.duplicates
     skippedIds = []
     sessionReviewedCount = 0
