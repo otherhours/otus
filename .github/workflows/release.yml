@@ -84,7 +84,7 @@ jobs:
             echo "build=$PLIST_BUILD"
             echo "tag=$TAG"
             echo "prerelease=$PRERELEASE"
-            echo "archive=Otus-${VERSION}-arm64.zip"
+            echo "archive=Otus-${VERSION}-arm64.dmg"
           } >> "$GITHUB_OUTPUT"
 
           echo "Resolved release: tag=$TAG version=$VERSION build=$PLIST_BUILD prerelease=$PRERELEASE"
@@ -112,12 +112,12 @@ jobs:
           codesign --verify --deep --strict --verbose=2 dist/Otus.app
           codesign -d --entitlements - dist/Otus.app
 
-      - name: Package zip archive and SHA-256 checksum
+      - name: Package styled DMG and SHA-256 checksum
         env:
           ARCHIVE: ${{ steps.version.outputs.archive }}
         run: |
           set -euo pipefail
-          ditto -c -k --sequesterRsrc --keepParent dist/Otus.app "dist/${ARCHIVE}"
+          DMG_PATH="dist/${ARCHIVE}" ./scripts/create-dmg.sh
           (
             cd dist
             shasum -a 256 "$ARCHIVE" > "${ARCHIVE}.sha256"
@@ -151,7 +151,7 @@ jobs:
           NOTES="$(cat <<EOF
           ### Install (macOS 26+, Apple Silicon)
 
-          Download \`${ARCHIVE}\`, unzip it, and drag \`Otus.app\` into \`/Applications\`.
+          Download \`${ARCHIVE}\`, open it, and drag \`Otus\` into \`Applications\`.
 
           This build is **ad-hoc signed** (not notarized with an Apple Developer ID). On first launch, macOS Gatekeeper may block it:
 
