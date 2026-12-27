@@ -443,11 +443,15 @@ public struct NoteDecision: Identifiable, Equatable, Hashable, Codable, Sendable
 
 public enum PendingActionKind: String, Codable, CaseIterable, Sendable {
   case mergeAppend = "merge_append"
+  case appendSection = "append_section"
+  case createHub = "create_hub"
   case trash = "trash"
 
   public var label: String {
     switch self {
     case .mergeAppend: return "Merge into note"
+    case .appendSection: return "Append section"
+    case .createHub: return "Create hub page"
     case .trash: return "Move to Trash"
     }
   }
@@ -474,6 +478,7 @@ public struct PendingAction: Identifiable, Equatable, Hashable, Codable, Sendabl
   public var status: PendingActionStatus
   public var syncedDay: CalendarDay?
   public var lastError: String?
+  public let targetStructureId: String?
 
   public init(
     id: String = UUID().uuidString,
@@ -489,7 +494,8 @@ public struct PendingAction: Identifiable, Equatable, Hashable, Codable, Sendabl
     createdDay: CalendarDay,
     status: PendingActionStatus = .pending,
     syncedDay: CalendarDay? = nil,
-    lastError: String? = nil
+    lastError: String? = nil,
+    targetStructureId: String? = nil
   ) {
     self.id = id
     self.kind = kind
@@ -505,11 +511,13 @@ public struct PendingAction: Identifiable, Equatable, Hashable, Codable, Sendabl
     self.status = status
     self.syncedDay = syncedDay
     self.lastError = lastError
+    self.targetStructureId = targetStructureId
   }
 }
 
 public struct PendingActionGroup: Identifiable, Equatable, Sendable {
   public var id: String
+  public let kind: PendingActionKind
   public let isMerge: Bool
   public let sourceNoteId: String
   public let sourceTitle: String
@@ -517,12 +525,232 @@ public struct PendingActionGroup: Identifiable, Equatable, Sendable {
   public let targetNoteId: String?
   public let targetTitle: String?
   public let targetObjectType: String?
+  public let targetStructureId: String?
   public let appendMarkdown: String
   public let createdDay: CalendarDay
   public let syncedDay: CalendarDay?
   public let isSynced: Bool
   public let lastError: String?
   public let actions: [PendingAction]
+
+  public init(
+    id: String,
+    kind: PendingActionKind,
+    isMerge: Bool,
+    sourceNoteId: String,
+    sourceTitle: String,
+    sourceObjectType: String,
+    targetNoteId: String? = nil,
+    targetTitle: String? = nil,
+    targetObjectType: String? = nil,
+    targetStructureId: String? = nil,
+    appendMarkdown: String = "",
+    createdDay: CalendarDay,
+    syncedDay: CalendarDay? = nil,
+    isSynced: Bool,
+    lastError: String? = nil,
+    actions: [PendingAction]
+  ) {
+    self.id = id
+    self.kind = kind
+    self.isMerge = isMerge
+    self.sourceNoteId = sourceNoteId
+    self.sourceTitle = sourceTitle
+    self.sourceObjectType = sourceObjectType
+    self.targetNoteId = targetNoteId
+    self.targetTitle = targetTitle
+    self.targetObjectType = targetObjectType
+    self.targetStructureId = targetStructureId
+    self.appendMarkdown = appendMarkdown
+    self.createdDay = createdDay
+    self.syncedDay = syncedDay
+    self.isSynced = isSynced
+    self.lastError = lastError
+    self.actions = actions
+  }
+}
+
+// MARK: - Cursor Proposals & Mirror Export Models
+
+public enum ProposalKind: String, Codable, CaseIterable, Sendable {
+  case appendSection = "append_section"
+  case mergeAppend = "merge_append"
+  case createHub = "create_hub"
+  case rework = "rework"
+
+  public var label: String {
+    switch self {
+    case .appendSection: return "Append section"
+    case .mergeAppend: return "Merge notes"
+    case .createHub: return "Create hub page"
+    case .rework: return "Needs rework"
+    }
+  }
+}
+
+public enum ProposalStatus: String, Codable, CaseIterable, Sendable {
+  case pending
+  case approved
+  case skipped
+  case rejected
+
+  public var label: String {
+    switch self {
+    case .pending: return "Pending"
+    case .approved: return "Approved"
+    case .skipped: return "Skipped"
+    case .rejected: return "Rejected"
+    }
+  }
+}
+
+public struct ProposalEvidence: Codable, Hashable, Sendable {
+  public let noteId: String
+  public let quote: String
+
+  public init(noteId: String, quote: String) {
+    self.noteId = noteId
+    self.quote = quote
+  }
+}
+
+public struct ProposalRecord: Identifiable, Equatable, Hashable, Codable, Sendable {
+  public let id: String
+  public let batchId: String
+  public let kind: ProposalKind
+  public let title: String
+  public let rationale: String
+  public let sourceNoteId: String?
+  public let sourceNoteTitle: String?
+  public let targetNoteId: String?
+  public let targetNoteTitle: String?
+  public let targetStructureId: String?
+  public let targetObjectType: String?
+  public let markdown: String
+  public let includeTrash: Bool
+  public let baseLastUpdatedISO: String?
+  public let evidence: [ProposalEvidence]
+  public let warnings: [String]
+  public let validationError: String?
+  public var status: ProposalStatus
+  public let createdDay: CalendarDay
+  public var reviewedDay: CalendarDay?
+  public let sourceFileName: String?
+
+  public init(
+    id: String = UUID().uuidString,
+    batchId: String = UUID().uuidString,
+    kind: ProposalKind,
+    title: String,
+    rationale: String = "",
+    sourceNoteId: String? = nil,
+    sourceNoteTitle: String? = nil,
+    targetNoteId: String? = nil,
+    targetNoteTitle: String? = nil,
+    targetStructureId: String? = nil,
+    targetObjectType: String? = nil,
+    markdown: String = "",
+    includeTrash: Bool = false,
+    baseLastUpdatedISO: String? = nil,
+    evidence: [ProposalEvidence] = [],
+    warnings: [String] = [],
+    validationError: String? = nil,
+    status: ProposalStatus = .pending,
+    createdDay: CalendarDay = .today(),
+    reviewedDay: CalendarDay? = nil,
+    sourceFileName: String? = nil
+  ) {
+    self.id = id
+    self.batchId = batchId
+    self.kind = kind
+    self.title = title
+    self.rationale = rationale
+    self.sourceNoteId = sourceNoteId
+    self.sourceNoteTitle = sourceNoteTitle
+    self.targetNoteId = targetNoteId
+    self.targetNoteTitle = targetNoteTitle
+    self.targetStructureId = targetStructureId
+    self.targetObjectType = targetObjectType
+    self.markdown = markdown
+    self.includeTrash = includeTrash
+    self.baseLastUpdatedISO = baseLastUpdatedISO
+    self.evidence = evidence
+    self.warnings = warnings
+    self.validationError = validationError
+    self.status = status
+    self.createdDay = createdDay
+    self.reviewedDay = reviewedDay
+    self.sourceFileName = sourceFileName
+  }
+}
+
+public struct MirrorExportOptions: Equatable, Sendable {
+  public var includeDailyNotes: Bool
+  public var includeWeblinkBodies: Bool
+  public var excludeUnhydrated: Bool
+  public var excludedTags: Set<String>
+
+  public init(
+    includeDailyNotes: Bool = false,
+    includeWeblinkBodies: Bool = false,
+    excludeUnhydrated: Bool = true,
+    excludedTags: Set<String> = []
+  ) {
+    self.includeDailyNotes = includeDailyNotes
+    self.includeWeblinkBodies = includeWeblinkBodies
+    self.excludeUnhydrated = excludeUnhydrated
+    self.excludedTags = excludedTags
+  }
+}
+
+public struct MirrorExportResult: Equatable, Sendable {
+  public let outputURL: URL
+  public let exportedNoteCount: Int
+  public let skippedNoteCount: Int
+  public let unhydratedSkippedCount: Int
+  public let weblinkBodiesRedactedCount: Int
+  public let hubCount: Int
+  public let orphanCount: Int
+  public let duplicatePairCount: Int
+
+  public init(
+    outputURL: URL,
+    exportedNoteCount: Int,
+    skippedNoteCount: Int,
+    unhydratedSkippedCount: Int,
+    weblinkBodiesRedactedCount: Int,
+    hubCount: Int,
+    orphanCount: Int,
+    duplicatePairCount: Int
+  ) {
+    self.outputURL = outputURL
+    self.exportedNoteCount = exportedNoteCount
+    self.skippedNoteCount = skippedNoteCount
+    self.unhydratedSkippedCount = unhydratedSkippedCount
+    self.weblinkBodiesRedactedCount = weblinkBodiesRedactedCount
+    self.hubCount = hubCount
+    self.orphanCount = orphanCount
+    self.duplicatePairCount = duplicatePairCount
+  }
+}
+
+public struct ProposalImportReport: Equatable, Sendable {
+  public let imported: [ProposalRecord]
+  public let rejectedCount: Int
+  public let skippedDuplicateCount: Int
+  public let warningCount: Int
+
+  public init(
+    imported: [ProposalRecord],
+    rejectedCount: Int,
+    skippedDuplicateCount: Int,
+    warningCount: Int
+  ) {
+    self.imported = imported
+    self.rejectedCount = rejectedCount
+    self.skippedDuplicateCount = skippedDuplicateCount
+    self.warningCount = warningCount
+  }
 }
 
 // MARK: - Discovery & Sync Models

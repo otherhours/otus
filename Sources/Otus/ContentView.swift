@@ -60,6 +60,8 @@ struct ContentView: View {
               switch state.selectedSection {
               case .queue:
                 QueueView(state: state)
+              case .proposals:
+                ProposalsView(state: state)
               case .pending:
                 PendingChangesView(state: state)
               case .done:
@@ -94,9 +96,23 @@ struct ContentView: View {
     .sheet(isPresented: $state.showConnectSheet) {
       ConnectCapacitiesSheet(state: state)
     }
+    .sheet(isPresented: $state.showExportMirrorSheet) {
+      ExportMirrorSheet(state: state)
+    }
+    .alert(
+      "Sync \(state.pendingGroups.count) change\(state.pendingGroups.count == 1 ? "" : "s") to Capacities?",
+      isPresented: $state.showSyncConfirmation
+    ) {
+      Button("Cancel", role: .cancel) {}
+      Button("Sync Now") {
+        state.syncPendingToCapacities()
+      }
+    } message: {
+      Text(state.syncConfirmationMessage)
+    }
   }
 
-  // MARK: - Minimal 3-Row Sidebar
+  // MARK: - Minimal 4-Row Sidebar
 
   private var sidebar: some View {
     VStack(alignment: .leading, spacing: 0) {
@@ -202,6 +218,16 @@ struct ContentView: View {
           .font(OtusType.metaStrong.monospacedDigit())
           .foregroundStyle(OtusPalette.mutedText)
       }
+    case .proposals:
+      let count = state.pendingProposalCount
+      if count > 0 {
+        Text("\(count)")
+          .font(OtusType.metaStrong.monospacedDigit())
+          .foregroundStyle(OtusPalette.mossText)
+          .padding(.horizontal, 6.5)
+          .padding(.vertical, 2)
+          .background(Capsule().fill(OtusPalette.mossSoft))
+      }
     case .pending:
       let count = state.pendingGroups.count
       if count > 0 {
@@ -262,9 +288,9 @@ struct ContentView: View {
           tint: OtusPalette.mossFill,
           disabled: state.isSyncingPending
         ) {
-          state.syncPendingToCapacities()
+          state.showSyncConfirmation = true
         }
-        .help("Push pending merges and Trash to Capacities (⇧⌘S)")
+        .help("Push pending changes to Capacities (⇧⌘S)")
       }
 
       if state.hasSavedToken {

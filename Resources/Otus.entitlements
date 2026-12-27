@@ -7,8 +7,8 @@
   <!-- Outbound HTTPS strictly for Capacities REST API 2.0 (https://api.capacities.io). Zero telemetry or third-party endpoints. -->
   <key>com.apple.security.network.client</key>
   <true/>
-  <!-- Optional read-only file picker solely for seeding local SQLite bodies from a local Capacities backup/ZIP. -->
-  <key>com.apple.security.files.user-selected.read-only</key>
+  <!-- User-selected file picker for seeding local SQLite bodies from a backup/ZIP and exporting the Cursor mirror folder. -->
+  <key>com.apple.security.files.user-selected.read-write</key>
   <true/>
 </dict>
 </plist>
