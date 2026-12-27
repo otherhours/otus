@@ -4,7 +4,7 @@
 
 # otus
 
-A simple, local-first macOS 26+ cleanup queue for **Capacities** — SwiftUI, system `sqlite3`, macOS Keychain, Apple `NaturalLanguage`, and Capacities REST API 2.0 with **zero third-party dependencies**.
+A quiet local-first macOS 26+ companion for curating your **Capacities** library — SwiftUI, system `sqlite3`, macOS Keychain, Apple `NaturalLanguage`, and Capacities REST API 2.0 with **zero third-party dependencies**.
 
 Otus caches your Capacities space locally, flags notes that are *potentially* useless, outdated, or redundant (possible duplicates by URL, stemmed title, or body text; short notes; old bookmarks; old unlinked notes; and unreviewed daily notes), and lets you review them **one at a time**:
 
