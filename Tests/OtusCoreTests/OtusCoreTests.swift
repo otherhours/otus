@@ -430,4 +430,84 @@ final class OtusCoreTests: XCTestCase {
       $0.firstId == "daily-1" || $0.secondId == "daily-1"
     })
   }
+
+  // MARK: - Duplicate Match Labels & Preview Cleaning
+
+  func testDuplicateMatchLabelsAreHonestAndPreserveReason() {
+    XCTAssertEqual(
+      PruningEngine.duplicateMatchLabel(duplicateReason: "Same link URL", overlapPercent: 100),
+      "Same link URL"
+    )
+    XCTAssertEqual(
+      PruningEngine.duplicateMatchLabel(duplicateReason: "Same title (Page & Page)", overlapPercent: 100),
+      "Exact title match"
+    )
+    XCTAssertEqual(
+      PruningEngine.duplicateMatchLabel(duplicateReason: "Similar title (78%)", overlapPercent: 78),
+      "Similar title (78%)"
+    )
+    XCTAssertEqual(
+      PruningEngine.duplicateMatchLabel(duplicateReason: "Overlapping text (62%)", overlapPercent: 62),
+      "Overlapping text (62%)"
+    )
+
+    let notes = [
+      VaultNote(id: "a", title: "Saved Essay", objectType: "Weblink", externalURL: "https://example.com/post"),
+      VaultNote(id: "b", title: "Another Title", objectType: "Weblink", externalURL: "https://example.com/post"),
+    ]
+    let pairs = VaultLoader.detectLikelyDuplicates(in: notes)
+    let queue = PruningEngine.buildQueue(notes: notes, duplicates: pairs, decisions: [:])
+    XCTAssertEqual(queue.first?.duplicateReason, "Same link URL")
+    XCTAssertTrue(queue.first?.reason.contains("Same link URL") == true)
+  }
+
+  func testSummarizePreviewCleansImageAnalysisAndExtractsLinks() {
+    let imageNote = VaultNote(
+      id: "img-1",
+      title: "Meaning of Life?",
+      objectType: "Page",
+      bodyMarkdown: "Media: !Image analysis:: OCR text: MEANING OF LIFE? Description: A hand-drawn illustration depicting a person contemplating the meaning of life."
+    )
+    let imgSummary = PruningEngine.summarizePreview(for: imageNote)
+    XCTAssertTrue(imgSummary.hasImageAttachment)
+    XCTAssertEqual(imgSummary.ocrText, "MEANING OF LIFE?")
+    XCTAssertEqual(
+      imgSummary.summaryText,
+      "A hand-drawn illustration depicting a person contemplating the meaning of life."
+    )
+    XCTAssertFalse(imgSummary.summaryText.contains("!Image analysis"))
+
+    let essayNote = VaultNote(
+      id: "essay-1",
+      title: "Meaning of Life",
+      objectType: "Page",
+      bodyMarkdown: """
+      Date/2015-07-02
+      - [The Tao Te Ching Summary](https://example.com/tao)
+      - https://personaltao.com/purpose/
+
+      From a western perspective, the meaning of life ends up as a destination.
+      """,
+      tags: ["Taoism"]
+    )
+    let essaySummary = PruningEngine.summarizePreview(for: essayNote)
+    XCTAssertFalse(essaySummary.hasImageAttachment)
+    XCTAssertNil(essaySummary.ocrText)
+    XCTAssertEqual(essaySummary.totalLinkCount, 2)
+    XCTAssertEqual(essaySummary.links.first?.label, "The Tao Te Ching Summary")
+    XCTAssertFalse(essaySummary.summaryText.contains("Date/2015-07-02"))
+    XCTAssertTrue(essaySummary.summaryText.contains("From a western perspective"))
+    XCTAssertEqual(essaySummary.metadataTags, ["Taoism"])
+
+    // Regular note mentioning "Description:" should NOT trigger image-analysis extraction
+    let regularNote = VaultNote(
+      id: "reg-1",
+      title: "API Spec",
+      objectType: "Page",
+      bodyMarkdown: "Overview paragraph.\n\nDescription: Field details belong here."
+    )
+    let regSummary = PruningEngine.summarizePreview(for: regularNote)
+    XCTAssertFalse(regSummary.hasImageAttachment)
+    XCTAssertTrue(regSummary.summaryText.contains("Overview paragraph."))
+  }
 }

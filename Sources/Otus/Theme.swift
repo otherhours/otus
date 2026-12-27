@@ -389,6 +389,7 @@ struct KeyboardShortcutsSheet: View {
     ("Space", "Skip note for later"),
     ("⌫", "Queue note for recoverable Capacities Trash"),
     ("O", "Open current note directly in Capacities desktop"),
+    ("1 / 2", "Open note A or B in Capacities (duplicate comparison)"),
     ("⌘Z", "Undo last decision"),
     ("⌘1 – ⌘3", "Switch between Queue, Pending, and Done"),
     ("⌘R", "Sync incremental updates from Capacities"),

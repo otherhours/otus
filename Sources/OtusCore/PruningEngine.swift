@@ -1,5 +1,42 @@
 import Foundation
 
+public struct NotePreviewLink: Identifiable, Hashable, Sendable {
+  public var id: String { "\(label)|\(urlString)" }
+  public let label: String
+  public let urlString: String
+
+  public init(label: String, urlString: String) {
+    self.label = label
+    self.urlString = urlString
+  }
+}
+
+/// Cleaned, human-readable preview extracted from a note body for compact comparison cards.
+public struct NotePreviewSummary: Hashable, Sendable {
+  public let summaryText: String
+  public let hasImageAttachment: Bool
+  public let ocrText: String?
+  public let links: [NotePreviewLink]
+  public let totalLinkCount: Int
+  public let metadataTags: [String]
+
+  public init(
+    summaryText: String,
+    hasImageAttachment: Bool,
+    ocrText: String?,
+    links: [NotePreviewLink],
+    totalLinkCount: Int,
+    metadataTags: [String]
+  ) {
+    self.summaryText = summaryText
+    self.hasImageAttachment = hasImageAttachment
+    self.ocrText = ocrText
+    self.links = links
+    self.totalLinkCount = totalLinkCount
+    self.metadataTags = metadataTags
+  }
+}
+
 /// Builds a ranked, plain-English queue of notes that are potentially useless, outdated,
 /// redundant, or worth folding into another note — plus safe merge text composition.
 public enum PruningEngine {
@@ -199,6 +236,179 @@ public enum PruningEngine {
     return String(format: "%.1f yrs old", years)
   }
 
+  /// Returns an honest, human-readable match badge for a duplicate candidate.
+  public static func duplicateMatchLabel(duplicateReason: String?, overlapPercent: Int?) -> String {
+    if let reason = duplicateReason?.trimmingCharacters(in: .whitespacesAndNewlines), !reason.isEmpty {
+      let lower = reason.lowercased()
+      if lower.contains("same link url") {
+        return "Same link URL"
+      }
+      if lower.hasPrefix("same title") {
+        return "Exact title match"
+      }
+      if lower.hasPrefix("similar title") {
+        if let pct = overlapPercent {
+          return "Similar title (\(pct)%)"
+        }
+        return "Similar title"
+      }
+      if lower.hasPrefix("overlapping text") {
+        if let pct = overlapPercent {
+          return "Overlapping text (\(pct)%)"
+        }
+        return "Overlapping text"
+      }
+    }
+    if let pct = overlapPercent {
+      return pct >= 100 ? "Exact title match" : "\(pct)% overlap"
+    }
+    return "Possible duplicate"
+  }
+
+  /// Extracts a clean, scannable preview summary for comparison cards, stripping raw
+  /// Capacities image-analysis metadata and separating links/tags from prose.
+  public static func summarizePreview(for note: VaultNote) -> NotePreviewSummary {
+    let raw = note.bodyMarkdown.trimmingCharacters(in: .whitespacesAndNewlines)
+    let fallbackDesc = (note.descriptionText ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let sourceText = raw.isEmpty ? fallbackDesc : raw
+
+    let lower = sourceText.lowercased()
+    let hasImage = note.objectType.lowercased() == "image"
+      || lower.contains("media: !image")
+      || lower.contains("!image analysis::")
+      || lower.contains("ocr text:")
+      || sourceText.range(of: #"!\[[^\]]*\]\([^)]+\)"#, options: .regularExpression) != nil
+
+    // Extract OCR text when Capacities emits inline image-analysis text
+    var ocrText: String? = nil
+    if let ocrRange = sourceText.range(
+      of: #"OCR\s+text:\s*(.+?)(?=\s+Description:|\n|$)"#,
+      options: [.regularExpression, .caseInsensitive]
+    ) {
+      let full = String(sourceText[ocrRange])
+      if let colon = full.range(of: ":") {
+        let extracted = full[colon.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+        if !extracted.isEmpty {
+          ocrText = extracted
+        }
+      }
+    }
+
+    // Extract external links (markdown links first, then bare URLs)
+    var seenURLs = Set<String>()
+    var links: [NotePreviewLink] = []
+    let nsSource = sourceText as NSString
+
+    if let mdLinkRegex = try? NSRegularExpression(pattern: #"(?<!!)\[([^\]]+)\]\((https?://[^)\s]+)\)"#) {
+      for match in mdLinkRegex.matches(in: sourceText, range: NSRange(location: 0, length: nsSource.length)) {
+        guard match.numberOfRanges > 2 else { continue }
+        let rawLabel = nsSource.substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+        let urlStr = nsSource.substring(with: match.range(at: 2)).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard seenURLs.insert(urlStr).inserted else { continue }
+        let label = rawLabel.isEmpty ? compactURLDisplay(urlStr) : rawLabel
+        links.append(NotePreviewLink(label: label, urlString: urlStr))
+      }
+    }
+
+    if let bareRegex = try? NSRegularExpression(pattern: #"https?://[^\s)>\]]+"#) {
+      for match in bareRegex.matches(in: sourceText, range: NSRange(location: 0, length: nsSource.length)) {
+        let urlStr = nsSource.substring(with: match.range)
+          .trimmingCharacters(in: CharacterSet(charactersIn: ".,;:!?\"'"))
+        guard seenURLs.insert(urlStr).inserted else { continue }
+        links.append(NotePreviewLink(label: compactURLDisplay(urlStr), urlString: urlStr))
+      }
+    }
+
+    // Build clean prose snippet skipping raw media markers, dates, and URL-only lines
+    var cleanedParagraphs: [String] = []
+    if hasImage, let descRange = sourceText.range(of: #"Description:\s*"#, options: [.regularExpression, .caseInsensitive]) {
+      let descBody = String(sourceText[descRange.upperBound...])
+        .components(separatedBy: "\n")
+        .first?
+        .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+      if !descBody.isEmpty {
+        cleanedParagraphs.append(descBody)
+      }
+    } else {
+      for rawLine in sourceText.components(separatedBy: "\n") {
+        var line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+        if line.isEmpty || line == "---" || line == "***" || line.hasPrefix("```") || line.hasPrefix("![") {
+          continue
+        }
+        // Skip Capacities internal metadata lines
+        let low = line.lowercased()
+        if low.hasPrefix("media: !image") || low.hasPrefix("!image analysis::") {
+          continue
+        }
+        if line.range(of: #"^date/\d{4}-\d{2}-\d{2}$"#, options: [.regularExpression, .caseInsensitive]) != nil {
+          continue
+        }
+        // Strip leading markdown syntax
+        line = line
+          .replacingOccurrences(of: #"^#{1,6}\s+"#, with: "", options: .regularExpression)
+          .replacingOccurrences(of: #"^[-*•>]\s+"#, with: "", options: .regularExpression)
+          .replacingOccurrences(of: #"\[([^\]]+)\]\((https?://[^)]+)\)"#, with: "$1", options: .regularExpression)
+          .replacingOccurrences(of: #"\[\[([^\]|]+)(?:\|([^\]]+))?\]\]"#, with: "$1", options: .regularExpression)
+          .replacingOccurrences(of: "**", with: "")
+          .replacingOccurrences(of: "__", with: "")
+          .trimmingCharacters(in: .whitespacesAndNewlines)
+
+        // Skip lines that are just a bare URL or were pure link bullets
+        if line.isEmpty || line.hasPrefix("http://") || line.hasPrefix("https://") {
+          continue
+        }
+        if links.contains(where: { $0.label == line }) {
+          continue
+        }
+        // Skip inline OCR-only line since we surface it separately
+        if low.hasPrefix("ocr text:") {
+          continue
+        }
+        cleanedParagraphs.append(line)
+        if cleanedParagraphs.joined(separator: " ").count >= 240 {
+          break
+        }
+      }
+    }
+
+    var summary = cleanedParagraphs.joined(separator: " ")
+    if summary.isEmpty && !note.excerpt.isEmpty && !hasImage {
+      summary = note.excerpt
+    }
+    if summary.count > 220 {
+      summary = String(summary.prefix(217)).trimmingCharacters(in: .whitespaces) + "…"
+    }
+
+    var metaTags: [String] = []
+    var seenTags = Set<String>()
+    for item in note.collections + note.tags {
+      let clean = item.trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !clean.isEmpty, seenTags.insert(clean.lowercased()).inserted else { continue }
+      metaTags.append(clean)
+      if metaTags.count >= 6 { break }
+    }
+
+    return NotePreviewSummary(
+      summaryText: summary,
+      hasImageAttachment: hasImage,
+      ocrText: ocrText,
+      links: Array(links.prefix(4)),
+      totalLinkCount: links.count,
+      metadataTags: metaTags
+    )
+  }
+
+  private static func compactURLDisplay(_ rawURL: String) -> String {
+    guard let url = URL(string: rawURL), let host = url.host else {
+      return rawURL
+    }
+    let cleanHost = host.hasPrefix("www.") ? String(host.dropFirst(4)) : host
+    let path = url.path == "/" ? "" : url.path
+    let combined = cleanHost + path
+    if combined.count <= 42 { return combined }
+    return String(combined.prefix(41)) + "…"
+  }
+
   // MARK: - Classification
 
   private static func classify(
@@ -213,9 +423,14 @@ public enum PruningEngine {
       let partnerId = pair.firstId == note.id ? pair.secondId : pair.firstId
       let partnerTitle = pair.firstId == note.id ? pair.secondTitle : pair.firstTitle
       let pct = Int((pair.similarity * 100).rounded())
-      let reason = pct >= 100
-        ? "Same title as \"\(partnerTitle)\""
-        : "\(pct)% overlap with \"\(partnerTitle)\""
+      let reason: String
+      if pair.reason.lowercased().contains("same link url") {
+        reason = "Same link URL as \"\(partnerTitle)\""
+      } else if pct >= 100 {
+        reason = "Same title as \"\(partnerTitle)\""
+      } else {
+        reason = "\(pct)% overlap with \"\(partnerTitle)\""
+      }
       return QueueCandidate(
         note: note,
         flag: .duplicate,
@@ -223,6 +438,7 @@ public enum PruningEngine {
         priorityScore: 100.0 + pair.similarity * 20.0 + ageBonus * 0.2,
         duplicatePartnerId: partnerId,
         duplicatePartnerTitle: partnerTitle,
+        duplicateReason: pair.reason,
         overlapPercent: pct
       )
     }
