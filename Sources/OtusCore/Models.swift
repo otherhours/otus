@@ -373,6 +373,7 @@ public struct QueueCandidate: Identifiable, Hashable, Sendable {
   public let priorityScore: Double
   public let duplicatePartnerId: String?
   public let duplicatePartnerTitle: String?
+  public let duplicateReason: String?
   public let overlapPercent: Int?
 
   public init(
@@ -382,6 +383,7 @@ public struct QueueCandidate: Identifiable, Hashable, Sendable {
     priorityScore: Double,
     duplicatePartnerId: String? = nil,
     duplicatePartnerTitle: String? = nil,
+    duplicateReason: String? = nil,
     overlapPercent: Int? = nil
   ) {
     self.note = note
@@ -390,6 +392,7 @@ public struct QueueCandidate: Identifiable, Hashable, Sendable {
     self.priorityScore = priorityScore
     self.duplicatePartnerId = duplicatePartnerId
     self.duplicatePartnerTitle = duplicatePartnerTitle
+    self.duplicateReason = duplicateReason
     self.overlapPercent = overlapPercent
   }
 }

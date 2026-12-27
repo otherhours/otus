@@ -12,7 +12,10 @@ struct QueueView: View {
   @State private var mergeSearch: String = ""
   @State private var selectedTargetId: String? = nil
   @State private var mergeMarkdownDraft: String = ""
-  @State private var showDuplicateFull: Bool = false
+  @State private var mergeWinnerId: String? = nil
+  @State private var expandedCardIds: Set<String> = []
+  @State private var showMergeTextEditor: Bool = false
+  @State private var showTrashPicker: Bool = false
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   enum ActionPanel: Equatable {
@@ -29,7 +32,13 @@ struct QueueView: View {
       if state.showSessionCompleteCard {
         sessionCompleteView
       } else if let candidate = state.currentCandidate {
-        noteStage(candidate)
+        let note = state.notesById[candidate.note.id] ?? candidate.note
+        if let partnerId = candidate.duplicatePartnerId,
+           let partner = state.notesById[partnerId] {
+          duplicateCompareStage(candidate: candidate, source: note, partner: partner)
+        } else {
+          noteStage(candidate)
+        }
       } else {
         emptyQueueView
       }
@@ -107,6 +116,715 @@ struct QueueView: View {
     .help("Calm daily target: \(goal) notes at a time")
   }
 
+  // MARK: - Side-by-Side Duplicate Comparison Stage
+
+  private func duplicateCompareStage(candidate: QueueCandidate, source: VaultNote, partner: VaultNote) -> some View {
+    let matchLabel = PruningEngine.duplicateMatchLabel(
+      duplicateReason: candidate.duplicateReason,
+      overlapPercent: candidate.overlapPercent
+    )
+    let isExactTitle = matchLabel == "Exact title match"
+    let headingText = isExactTitle
+      ? "Two notes share “\(source.title)”"
+      : (matchLabel == "Same link URL" ? "Two bookmarks save the same link" : "Possible duplicate pair")
+    let sourceSummary = PruningEngine.summarizePreview(for: source)
+    let partnerSummary = PruningEngine.summarizePreview(for: partner)
+    let hasModalPanel = activePanel != .none || showTrashPicker || mergeWinnerId != nil
+
+    return VStack(spacing: 0) {
+      ScrollView {
+        VStack(alignment: .leading, spacing: 18) {
+          // Comparison header
+          VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+              HStack(spacing: 5) {
+                Image(systemName: "square.on.square")
+                  .font(.system(size: 11, weight: .semibold))
+                Text(matchLabel)
+                  .font(OtusType.metaStrong)
+              }
+              .foregroundStyle(OtusPalette.ochreText)
+              .padding(.horizontal, 9)
+              .padding(.vertical, 3.5)
+              .background(Capsule().fill(OtusPalette.ochreSoft))
+
+              OtusTypeChip(objectType: source.objectType)
+              if partner.objectType.lowercased() != source.objectType.lowercased() {
+                OtusTypeChip(objectType: partner.objectType)
+              }
+            }
+
+            Text(headingText)
+              .font(.system(size: 23, weight: .medium, design: .serif))
+              .tracking(-0.3)
+              .foregroundStyle(.primary)
+              .fixedSize(horizontal: false, vertical: true)
+
+            Text("Compare both notes side by side, open either one in Capacities, or pick which one to keep.")
+              .font(OtusType.body)
+              .foregroundStyle(OtusPalette.mutedText)
+          }
+
+          // Backup-body hint if space is mostly unhydrated
+          if state.vaultSource?.kind == .capacitiesAPI
+              && state.hydratedBodyCount < max(10, state.notes.count / 4)
+              && (!source.hasLoadedBody || !partner.hasLoadedBody) {
+            backupBodyHintBanner
+          }
+
+          // Two equal comparison cards
+          HStack(alignment: .top, spacing: 14) {
+            duplicateNoteCard(
+              note: source,
+              other: partner,
+              summary: sourceSummary,
+              otherSummary: partnerSummary,
+              defaultRoleLabel: "In queue · A",
+              shortcutKey: "1",
+              mergeDirectionLabel: "Merges into B →",
+              isLeft: true
+            )
+            duplicateNoteCard(
+              note: partner,
+              other: source,
+              summary: partnerSummary,
+              otherSummary: sourceSummary,
+              defaultRoleLabel: "Match · B",
+              shortcutKey: "2",
+              mergeDirectionLabel: "← Merges into A",
+              isLeft: false
+            )
+          }
+          .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 28)
+        .padding(.vertical, 24)
+        .frame(maxWidth: 1020, alignment: .leading)
+        .frame(maxWidth: .infinity)
+      }
+
+      // Docked footer area (never overlays or clips scrolled card text)
+      VStack(spacing: 0) {
+        OtusRule()
+
+        if activePanel != .none {
+          inlineDrawer(for: candidate, note: source)
+            .padding(.horizontal, 28)
+            .padding(.vertical, 16)
+            .frame(maxWidth: 1020)
+            .frame(maxWidth: .infinity)
+            .background(OtusPalette.elevatedSurface)
+            .overlay(alignment: .bottom) { OtusRule(opacity: 0.7) }
+            .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+        } else if showTrashPicker {
+          duplicateTrashPickerDrawer(source: source, partner: partner)
+            .padding(.horizontal, 28)
+            .padding(.vertical, 14)
+            .frame(maxWidth: 1020)
+            .frame(maxWidth: .infinity)
+            .background(OtusPalette.elevatedSurface)
+            .overlay(alignment: .bottom) { OtusRule(opacity: 0.7) }
+            .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+        } else if let winnerId = mergeWinnerId,
+                  showMergeTextEditor,
+                  let winner = winnerId == source.id ? source : (winnerId == partner.id ? partner : nil) {
+          let loser = winner.id == source.id ? partner : source
+          duplicateMergeEditorDrawer(winner: winner, loser: loser)
+            .padding(.horizontal, 28)
+            .padding(.vertical, 14)
+            .frame(maxWidth: 1020)
+            .frame(maxWidth: .infinity)
+            .background(OtusPalette.elevatedSurface)
+            .overlay(alignment: .bottom) { OtusRule(opacity: 0.7) }
+            .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+        }
+
+        if let winnerId = mergeWinnerId,
+           activePanel == .none,
+           !showTrashPicker {
+          let winner = winnerId == source.id ? source : partner
+          let loser = winnerId == source.id ? partner : source
+          duplicateMergeConfirmDock(winner: winner, loser: loser)
+        } else {
+          duplicateActionDock(for: candidate, source: source, partner: partner)
+        }
+      }
+      .animation(otusMotion(.easeOut(duration: 0.18), reduceMotion: reduceMotion), value: activePanel)
+      .animation(otusMotion(.easeOut(duration: 0.18), reduceMotion: reduceMotion), value: mergeWinnerId)
+      .animation(otusMotion(.easeOut(duration: 0.18), reduceMotion: reduceMotion), value: showTrashPicker)
+      .animation(otusMotion(.easeOut(duration: 0.18), reduceMotion: reduceMotion), value: showMergeTextEditor)
+    }
+    .background {
+      if !hasModalPanel {
+        Group {
+          Button("") { state.keepBoth(source, partner) }.keyboardShortcut("k", modifiers: [])
+          Button("") { openRework() }.keyboardShortcut("r", modifiers: [])
+          Button("") { openMerge(for: candidate, note: source, preselectedTarget: partner) }.keyboardShortcut("m", modifiers: [])
+          Button("") { state.skipNote(source) }.keyboardShortcut(.space, modifiers: [])
+          Button("") { showTrashPicker = true }.keyboardShortcut(.delete, modifiers: [])
+          Button("") { state.openInCapacities(source) }.keyboardShortcut("1", modifiers: [])
+          Button("") { state.openInCapacities(partner) }.keyboardShortcut("2", modifiers: [])
+          Button("") { state.openInCapacities(source) }.keyboardShortcut("o", modifiers: [])
+        }
+        .opacity(0)
+        .frame(width: 0, height: 0)
+        .accessibilityHidden(true)
+      } else {
+        Group {
+          Button("") {
+            activePanel = .none
+            showTrashPicker = false
+            showMergeTextEditor = false
+            mergeWinnerId = nil
+          }
+          .keyboardShortcut(.escape, modifiers: [])
+          Button("") { state.openInCapacities(source) }.keyboardShortcut("1", modifiers: [])
+          Button("") { state.openInCapacities(partner) }.keyboardShortcut("2", modifiers: [])
+        }
+        .opacity(0)
+        .frame(width: 0, height: 0)
+        .accessibilityHidden(true)
+      }
+    }
+  }
+
+  private func duplicateNoteCard(
+    note: VaultNote,
+    other: VaultNote,
+    summary: NotePreviewSummary,
+    otherSummary: NotePreviewSummary,
+    defaultRoleLabel: String,
+    shortcutKey: String,
+    mergeDirectionLabel: String,
+    isLeft: Bool
+  ) -> some View {
+    let isWinner = mergeWinnerId == note.id
+    let isLoser = mergeWinnerId != nil && mergeWinnerId != note.id
+    let isExpanded = expandedCardIds.contains(note.id)
+    let isHydrating = state.hydratingNoteIds.contains(note.id)
+    let ageText = note.lastTouchedDay.map {
+      let days = note.ageDays(on: .today())
+      return days >= 365 ? "\(PruningEngine.formatAge(days)) (\($0.displayShort))" : PruningEngine.formatAge(days)
+    }
+
+    let roleLabel = isWinner ? "Keeping" : (isLoser ? mergeDirectionLabel : defaultRoleLabel)
+    let roleBg: Color = isWinner ? OtusPalette.mossFill : (isLoser ? OtusPalette.ochreSoft : OtusPalette.subtleFill)
+    let roleFg: Color = isWinner ? .white : (isLoser ? OtusPalette.ochreText : OtusPalette.mutedText)
+
+    let cardBg: Color = isWinner ? OtusPalette.mossSoft.opacity(0.32) : (isLoser ? OtusPalette.subtleFill.opacity(0.6) : OtusPalette.elevatedSurface)
+    let borderColor: Color = isWinner ? OtusPalette.mossFill : (isLoser ? OtusPalette.hairline.opacity(1.8) : OtusPalette.hairline)
+    let borderStyle = isLoser ? StrokeStyle(lineWidth: 1.2, dash: [5, 4]) : StrokeStyle(lineWidth: isWinner ? 1.5 : 0.75)
+
+    let signals = duplicateSignals(note: note, other: other, summary: summary, otherSummary: otherSummary)
+
+    return VStack(alignment: .leading, spacing: 14) {
+      // Top row: role chip + dedicated Open in Capacities button
+      HStack(spacing: 8) {
+        Text(roleLabel)
+          .font(OtusType.metaStrong)
+          .foregroundStyle(roleFg)
+          .padding(.horizontal, 9)
+          .padding(.vertical, 3.5)
+          .background(Capsule().fill(roleBg))
+          .lineLimit(1)
+
+        Spacer(minLength: 6)
+
+        OtusActionPill(
+          title: "Open in Capacities",
+          icon: "arrow.up.forward.app",
+          keyHint: shortcutKey
+        ) {
+          state.openInCapacities(note)
+        }
+        .help("Open “\(note.title)” in Capacities (\(shortcutKey))")
+      }
+
+      // Title + symmetrical metadata + comparison signals
+      VStack(alignment: .leading, spacing: 8) {
+        Text(note.title)
+          .font(.system(size: 20, weight: .medium, design: .serif))
+          .tracking(-0.25)
+          .foregroundStyle(.primary)
+          .textSelection(.enabled)
+          .fixedSize(horizontal: false, vertical: true)
+
+        HStack(spacing: 6) {
+          Text(note.hasLoadedBody ? (note.isWeblink ? (note.domain ?? "Weblink") : "\(note.wordCount) words") : "Not cached yet")
+            .font(OtusType.metaStrong.monospacedDigit())
+            .foregroundStyle(note.hasLoadedBody ? Color.primary.opacity(0.86) : OtusPalette.mutedText)
+
+          if let ageText {
+            Text("·").foregroundStyle(OtusPalette.mutedText.opacity(0.6))
+            Text(ageText)
+              .font(OtusType.meta)
+              .foregroundStyle(OtusPalette.mutedText)
+          }
+
+          if summary.hasImageAttachment {
+            Text("·").foregroundStyle(OtusPalette.mutedText.opacity(0.6))
+            Text("1 image")
+              .font(OtusType.meta)
+              .foregroundStyle(OtusPalette.mutedText)
+          } else if summary.totalLinkCount > 0 {
+            Text("·").foregroundStyle(OtusPalette.mutedText.opacity(0.6))
+            Text("\(summary.totalLinkCount) link\(summary.totalLinkCount == 1 ? "" : "s")")
+              .font(OtusType.meta.monospacedDigit())
+              .foregroundStyle(OtusPalette.mutedText)
+          }
+        }
+        .lineLimit(1)
+
+        if !signals.isEmpty || (note.hasLoadedBody && !note.inboundLinks.isEmpty) {
+          HStack(spacing: 6) {
+            ForEach(signals, id: \.label) { sig in
+              Text(sig.label)
+                .font(OtusType.metaStrong)
+                .foregroundStyle(sig.foreground)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(sig.background))
+            }
+
+            if note.hasLoadedBody && !note.inboundLinks.isEmpty {
+              HStack(spacing: 4) {
+                Image(systemName: "arrow.turn.down.right")
+                  .font(.system(size: 10.5, weight: .semibold))
+                Text("Linked by \(note.inboundLinks.count)")
+                  .font(OtusType.metaStrong.monospacedDigit())
+              }
+              .foregroundStyle(OtusPalette.ochreText)
+              .padding(.horizontal, 8)
+              .padding(.vertical, 3)
+              .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(OtusPalette.ochreSoft))
+            }
+          }
+        }
+      }
+
+      // Cleaned preview box (summary / attachment / links / tags)
+      duplicateContentPreview(note: note, summary: summary, isHydrating: isHydrating)
+
+      // Expandable full text toggle
+      if note.hasLoadedBody && (!note.bodyMarkdown.isEmpty || !(note.descriptionText ?? "").isEmpty) {
+        Button {
+          withAnimation(otusMotion(.easeOut(duration: 0.16), reduceMotion: reduceMotion)) {
+            if isExpanded {
+              expandedCardIds.remove(note.id)
+            } else {
+              expandedCardIds.insert(note.id)
+              state.hydrateNoteIfNeeded(note.id)
+            }
+          }
+        } label: {
+          HStack(spacing: 5) {
+            Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+              .font(.system(size: 11, weight: .semibold))
+            Text(isExpanded ? "Hide full text" : "Show full text")
+              .font(OtusType.controlRegular)
+          }
+          .foregroundStyle(OtusPalette.mutedText)
+          .padding(.horizontal, 9)
+          .padding(.vertical, 4.5)
+          .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(OtusPalette.subtleFill))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(isExpanded ? "Hide full text for \(note.title)" : "Show full text for \(note.title)")
+
+        if isExpanded {
+          VStack(alignment: .leading, spacing: 10) {
+            OtusRule(opacity: 0.7)
+            MarkdownRenderView(
+              markdown: note.bodyMarkdown.isEmpty ? (note.descriptionText ?? "") : note.bodyMarkdown
+            )
+          }
+          .padding(.top, 2)
+        }
+      }
+
+      Spacer(minLength: 0)
+
+      // Card-level primary decision
+      Button {
+        activePanel = .none
+        showTrashPicker = false
+        if isWinner {
+          mergeWinnerId = nil
+          showMergeTextEditor = false
+        } else {
+          mergeWinnerId = note.id
+          showMergeTextEditor = false
+          mergeMarkdownDraft = PruningEngine.composeMergeMarkdown(source: other, day: .today())
+        }
+      } label: {
+        HStack(spacing: 6) {
+          Image(systemName: isWinner ? "checkmark.circle.fill" : (isLeft ? "arrow.left.to.line" : "arrow.right.to.line"))
+            .font(.system(size: 12.5, weight: .semibold))
+          Text(isWinner ? "Selected to keep" : (isLoser ? "Switch to keep this instead" : "Keep this · Merge other in"))
+            .font(OtusType.control)
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.vertical, 9)
+        .padding(.horizontal, 12)
+        .foregroundStyle(isWinner ? .white : (isLoser ? OtusPalette.mutedText : OtusPalette.mossText))
+        .background(
+          RoundedRectangle(cornerRadius: 10, style: .continuous)
+            .fill(isWinner ? OtusPalette.mossFill : (isLoser ? OtusPalette.elevatedSurface : OtusPalette.mossSoft))
+        )
+        .overlay(
+          RoundedRectangle(cornerRadius: 10, style: .continuous)
+            .strokeBorder(isWinner ? .clear : (isLoser ? OtusPalette.hairline : OtusPalette.mossFill.opacity(0.28)), lineWidth: 0.75)
+        )
+      }
+      .buttonStyle(.plain)
+    }
+    .padding(18)
+    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+    .background(RoundedRectangle(cornerRadius: 14, style: .continuous).fill(cardBg))
+    .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous).strokeBorder(borderColor, style: borderStyle))
+    .opacity(isLoser ? 0.84 : 1.0)
+  }
+
+  private func duplicateContentPreview(note: VaultNote, summary: NotePreviewSummary, isHydrating: Bool) -> some View {
+    VStack(alignment: .leading, spacing: 10) {
+      if isHydrating && !note.hasLoadedBody {
+        HStack(spacing: 8) {
+          ProgressView().controlSize(.small)
+          Text("Fetching note preview from Capacities…")
+            .font(OtusType.meta)
+            .foregroundStyle(OtusPalette.mutedText)
+        }
+      } else if !note.hasLoadedBody {
+        HStack(spacing: 10) {
+          Text("Note text not cached yet.")
+            .font(OtusType.meta)
+            .foregroundStyle(OtusPalette.mutedText)
+          Spacer()
+          OtusActionPill(title: "Fetch Now", icon: "icloud.and.arrow.down") {
+            state.hydrateNoteIfNeeded(note.id, force: true)
+          }
+        }
+      } else if summary.hasImageAttachment {
+        HStack(alignment: .top, spacing: 11) {
+          RoundedRectangle(cornerRadius: 8, style: .continuous)
+            .fill(OtusPalette.ochreSoft)
+            .frame(width: 48, height: 48)
+            .overlay(
+              Image(systemName: "photo.on.rectangle.angled")
+                .font(.system(size: 18, weight: .medium))
+                .foregroundStyle(OtusPalette.ochreText)
+            )
+            .overlay(
+              RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(OtusPalette.ochreFill.opacity(0.25), lineWidth: 0.75)
+            )
+            .accessibilityHidden(true)
+
+          VStack(alignment: .leading, spacing: 4) {
+            if let ocr = summary.ocrText {
+              Text("OCR: “\(ocr)”")
+                .font(OtusType.metaStrong)
+                .foregroundStyle(.primary)
+                .lineLimit(2)
+            } else {
+              Text("Image attachment")
+                .font(OtusType.metaStrong)
+                .foregroundStyle(.primary)
+            }
+            if !summary.summaryText.isEmpty {
+              Text(summary.summaryText)
+                .font(OtusType.meta)
+                .foregroundStyle(OtusPalette.mutedText)
+                .lineSpacing(3)
+                .lineLimit(4)
+            }
+          }
+        }
+      } else {
+        if let urlStr = note.externalURL, let url = URL(string: urlStr) {
+          HStack(spacing: 8) {
+            Image(systemName: "safari")
+              .font(.system(size: 12))
+              .foregroundStyle(OtusPalette.indigoText)
+            Text(note.domain ?? urlStr)
+              .font(OtusType.metaStrong)
+              .foregroundStyle(OtusPalette.indigoText)
+              .lineLimit(1)
+            Spacer()
+            Button("Open Link") { NSWorkspace.shared.open(url) }
+              .buttonStyle(.plain)
+              .font(OtusType.metaStrong)
+              .foregroundStyle(OtusPalette.indigoText)
+          }
+        }
+
+        if !summary.summaryText.isEmpty {
+          Text(summary.summaryText)
+            .font(OtusType.body)
+            .foregroundStyle(Color.primary.opacity(0.86))
+            .lineSpacing(3.5)
+            .lineLimit(4)
+        } else if note.externalURL == nil {
+          Text("Empty note — safe to merge away or trash.")
+            .font(OtusType.body.italic())
+            .foregroundStyle(OtusPalette.mutedText)
+        }
+
+        if !summary.links.isEmpty {
+          VStack(alignment: .leading, spacing: 4) {
+            ForEach(summary.links.prefix(3)) { link in
+              if let url = URL(string: link.urlString) {
+                Button {
+                  NSWorkspace.shared.open(url)
+                } label: {
+                  HStack(spacing: 5) {
+                    Image(systemName: "arrow.up.right")
+                      .font(.system(size: 10.5, weight: .semibold))
+                    Text(link.label)
+                      .font(OtusType.meta)
+                      .lineLimit(1)
+                  }
+                  .foregroundStyle(OtusPalette.indigoText)
+                }
+                .buttonStyle(.plain)
+              }
+            }
+            if summary.totalLinkCount > 3 {
+              Text("+\(summary.totalLinkCount - 3) more link\(summary.totalLinkCount - 3 == 1 ? "" : "s")")
+                .font(OtusType.meta)
+                .foregroundStyle(OtusPalette.mutedText)
+            }
+          }
+        }
+
+        if !summary.metadataTags.isEmpty {
+          ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 5) {
+              ForEach(summary.metadataTags, id: \.self) { tag in
+                Text(tag)
+                  .font(OtusType.meta)
+                  .foregroundStyle(OtusPalette.mutedText)
+                  .padding(.horizontal, 7)
+                  .padding(.vertical, 2.5)
+                  .background(Capsule().fill(OtusPalette.elevatedSurface))
+                  .overlay(Capsule().strokeBorder(OtusPalette.hairline, lineWidth: 0.75))
+              }
+            }
+          }
+        }
+      }
+    }
+    .padding(12)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(RoundedRectangle(cornerRadius: 10, style: .continuous).fill(OtusPalette.subtleFill))
+    .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous).strokeBorder(OtusPalette.hairline.opacity(0.8), lineWidth: 0.75))
+  }
+
+  private struct ComparisonSignal {
+    let label: String
+    let foreground: Color
+    let background: Color
+  }
+
+  private func duplicateSignals(
+    note: VaultNote,
+    other: VaultNote,
+    summary: NotePreviewSummary,
+    otherSummary: NotePreviewSummary
+  ) -> [ComparisonSignal] {
+    var out: [ComparisonSignal] = []
+    if note.hasLoadedBody && other.hasLoadedBody && !note.isWeblink && !other.isWeblink {
+      let diff = note.wordCount - other.wordCount
+      if diff >= 30 {
+        out.append(ComparisonSignal(label: "Longer (+\(diff) words)", foreground: OtusPalette.mossText, background: OtusPalette.mossSoft))
+      }
+    }
+    if summary.hasImageAttachment && !otherSummary.hasImageAttachment {
+      out.append(ComparisonSignal(label: "Has image", foreground: OtusPalette.indigoText, background: OtusPalette.indigoSoft))
+    }
+    if let d1 = note.lastTouchedDay, let d2 = other.lastTouchedDay, d1 != d2 {
+      if d1 > d2 {
+        out.append(ComparisonSignal(label: "Newer", foreground: OtusPalette.mutedText, background: OtusPalette.subtleFill))
+      } else {
+        out.append(ComparisonSignal(label: "Older", foreground: OtusPalette.mutedText, background: OtusPalette.subtleFill))
+      }
+    }
+    return out
+  }
+
+  private func duplicateActionDock(for candidate: QueueCandidate, source: VaultNote, partner: VaultNote) -> some View {
+    HStack(spacing: 10) {
+      OtusActionPill(
+        title: "Keep both",
+        icon: "checkmark",
+        keyHint: "K",
+        softTint: OtusPalette.mossSoft,
+        foreground: OtusPalette.mossText
+      ) {
+        state.keepBoth(source, partner)
+        resetPanels()
+      }
+
+      OtusActionPill(
+        title: "Rework",
+        icon: "pencil",
+        keyHint: "R",
+        tint: activePanel == .rework ? OtusPalette.mossFill : nil
+      ) {
+        showTrashPicker = false
+        if activePanel == .rework {
+          activePanel = .none
+        } else {
+          openRework()
+        }
+      }
+
+      OtusActionPill(
+        title: "Skip",
+        icon: "forward",
+        keyHint: "Space"
+      ) {
+        state.skipNote(source)
+        resetPanels()
+      }
+
+      Spacer()
+
+      OtusActionPill(
+        title: "Trash…",
+        icon: "trash",
+        keyHint: "⌫",
+        softTint: OtusPalette.rustSoft,
+        foreground: OtusPalette.rustText
+      ) {
+        activePanel = .none
+        showTrashPicker.toggle()
+      }
+    }
+    .padding(.horizontal, 28)
+    .padding(.vertical, 14)
+    .frame(maxWidth: 1020)
+    .frame(maxWidth: .infinity)
+    .background(OtusPalette.canvasBase.opacity(0.95))
+  }
+
+  private func duplicateMergeConfirmDock(winner: VaultNote, loser: VaultNote) -> some View {
+    HStack(spacing: 10) {
+      OtusActionPill(title: "Cancel", keyHint: "Esc") {
+        mergeWinnerId = nil
+        showMergeTextEditor = false
+      }
+
+      OtusActionPill(
+        title: showMergeTextEditor ? "Hide text" : "Edit merged text",
+        icon: "square.and.pencil",
+        tint: showMergeTextEditor ? OtusPalette.mossFill : nil
+      ) {
+        showMergeTextEditor.toggle()
+      }
+
+      if loser.hasLoadedBody && !loser.inboundLinks.isEmpty {
+        HStack(spacing: 5) {
+          Image(systemName: "exclamationmark.triangle")
+            .font(.system(size: 11.5))
+          Text("\(loser.inboundLinks.count) link\(loser.inboundLinks.count == 1 ? "" : "s") point to “\(shortLabel(loser.title))”")
+            .font(OtusType.meta)
+        }
+        .foregroundStyle(OtusPalette.ochreText)
+      }
+
+      Spacer()
+
+      OtusActionPill(
+        title: "Merge “\(shortLabel(loser.title))” into “\(shortLabel(winner.title))”",
+        icon: "arrow.triangle.merge",
+        keyHint: "⌘↩",
+        tint: OtusPalette.mossFill
+      ) {
+        state.queueMerge(source: loser, into: winner, appendMarkdown: mergeMarkdownDraft)
+        resetPanels()
+      }
+      .keyboardShortcut(.return, modifiers: [.command])
+    }
+    .padding(.horizontal, 28)
+    .padding(.vertical, 14)
+    .frame(maxWidth: 1020)
+    .frame(maxWidth: .infinity)
+    .background(OtusPalette.canvasBase.opacity(0.95))
+  }
+
+  private func duplicateMergeEditorDrawer(winner: VaultNote, loser: VaultNote) -> some View {
+    VStack(alignment: .leading, spacing: 8) {
+      HStack {
+        Text("Text appended to “\(winner.title)” (editable — “\(loser.title)” moves to Trash only if append succeeds):")
+          .font(OtusType.metaStrong)
+          .foregroundStyle(OtusPalette.mutedText)
+        Spacer()
+        Button("Done") { showMergeTextEditor = false }
+          .buttonStyle(.plain)
+          .font(OtusType.metaStrong)
+          .foregroundStyle(OtusPalette.mutedText)
+      }
+      TextEditor(text: $mergeMarkdownDraft)
+        .font(OtusType.mono)
+        .scrollContentBackground(.hidden)
+        .padding(8)
+        .frame(height: 92)
+        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(OtusPalette.canvasBase))
+        .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(OtusPalette.hairline, lineWidth: 0.75))
+    }
+  }
+
+  private func duplicateTrashPickerDrawer(source: VaultNote, partner: VaultNote) -> some View {
+    HStack(spacing: 12) {
+      Text("Which note should move to recoverable Capacities Trash?")
+        .font(OtusType.control)
+      Spacer()
+      OtusActionPill(
+        title: "Trash “\(shortLabel(source.title))”",
+        icon: "trash",
+        softTint: OtusPalette.rustSoft,
+        foreground: OtusPalette.rustText
+      ) {
+        state.queueTrash(source)
+        resetPanels()
+      }
+      OtusActionPill(
+        title: "Trash “\(shortLabel(partner.title))”",
+        icon: "trash",
+        softTint: OtusPalette.rustSoft,
+        foreground: OtusPalette.rustText
+      ) {
+        state.queueTrash(partner)
+        resetPanels()
+      }
+      Button("Cancel") { showTrashPicker = false }
+        .buttonStyle(.plain)
+        .font(OtusType.metaStrong)
+        .foregroundStyle(OtusPalette.mutedText)
+    }
+  }
+
+  private var backupBodyHintBanner: some View {
+    HStack(spacing: 10) {
+      Image(systemName: "bolt.horizontal")
+        .foregroundStyle(OtusPalette.indigoText)
+      Text("Only \(state.hydratedBodyCount.formatted())/\(state.notes.count.formatted()) note bodies are cached locally. Load them once from your Capacities backup for instant browsing and better duplicate checks.")
+        .font(OtusType.meta)
+        .foregroundStyle(Color.primary.opacity(0.85))
+      Spacer()
+      OtusActionPill(title: "Load Backup…") {
+        state.presentSeedFromBackupPicker()
+      }
+    }
+    .padding(12)
+    .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(OtusPalette.indigoSoft))
+  }
+
+  private func shortLabel(_ raw: String) -> String {
+    raw.count > 24 ? String(raw.prefix(23)) + "…" : raw
+  }
+
   // MARK: - One Note at a Time Reading Stage
 
   private func noteStage(_ candidate: QueueCandidate) -> some View {
@@ -168,27 +886,9 @@ struct QueueView: View {
             }
           }
 
-          // Duplicate partner comparison box
-          if let partnerId = candidate.duplicatePartnerId,
-             let partner = state.notesById[partnerId] {
-            duplicateComparisonBox(candidate: candidate, source: note, partner: partner, overlapPercent: candidate.overlapPercent)
-          }
-
           // Backup-body hint if user hasn't loaded note text yet
           if state.vaultSource?.kind == .capacitiesAPI && state.hydratedBodyCount < max(10, state.notes.count / 4) && !note.hasLoadedBody && !isHydrating {
-            HStack(spacing: 10) {
-              Image(systemName: "bolt.horizontal")
-                .foregroundStyle(OtusPalette.indigoText)
-              Text("Only \(state.hydratedBodyCount.formatted())/\(state.notes.count.formatted()) note bodies are cached locally. Load them once from your Capacities backup for instant browsing and better duplicate checks.")
-                .font(OtusType.meta)
-                .foregroundStyle(Color.primary.opacity(0.85))
-              Spacer()
-              OtusActionPill(title: "Load Backup…") {
-                state.presentSeedFromBackupPicker()
-              }
-            }
-            .padding(12)
-            .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(OtusPalette.indigoSoft))
+            backupBodyHintBanner
           }
 
           // External link strip for Weblinks
@@ -369,80 +1069,6 @@ struct QueueView: View {
     .padding(.horizontal, 9)
     .padding(.vertical, 3.5)
     .background(Capsule().fill(bg))
-  }
-
-  private func duplicateComparisonBox(candidate: QueueCandidate, source: VaultNote, partner: VaultNote, overlapPercent: Int?) -> some View {
-    let ageLabel = partner.lastTouchedDay != nil
-      ? PruningEngine.formatAge(partner.ageDays(on: .today()))
-      : ""
-    var metaParts: [String] = []
-    if let overlapPercent {
-      metaParts.append("\(overlapPercent)% match")
-    }
-    metaParts.append(partner.hasLoadedBody ? "\(partner.wordCount) words" : "Not cached yet")
-    if !ageLabel.isEmpty {
-      metaParts.append(ageLabel)
-    }
-    let metaText = metaParts.joined(separator: " · ")
-
-    return VStack(alignment: .leading, spacing: 8) {
-      HStack(spacing: 10) {
-        Image(systemName: "square.on.square")
-          .font(.system(size: 13))
-          .foregroundStyle(OtusPalette.ochreText)
-        VStack(alignment: .leading, spacing: 2) {
-          Text(partner.title)
-            .font(OtusType.rowTitle)
-            .lineLimit(1)
-          Text(metaText)
-            .font(OtusType.meta)
-            .foregroundStyle(OtusPalette.mutedText)
-        }
-        Spacer()
-        Button(showDuplicateFull ? "Hide" : "Peek") {
-          showDuplicateFull.toggle()
-          if showDuplicateFull {
-            state.hydrateNoteIfNeeded(partner.id)
-          }
-        }
-        .buttonStyle(.plain)
-        .font(OtusType.metaStrong)
-        .foregroundStyle(OtusPalette.mutedText)
-
-        OtusActionPill(
-          title: "Merge into This",
-          icon: "arrow.triangle.merge",
-          softTint: OtusPalette.mossSoft,
-          foreground: OtusPalette.mossText
-        ) {
-          openMerge(for: candidate, note: source, preselectedTarget: partner)
-        }
-      }
-
-      if showDuplicateFull {
-        OtusRule(opacity: 0.6)
-        if state.hydratingNoteIds.contains(partner.id) && !partner.hasLoadedBody {
-          HStack(spacing: 8) {
-            ProgressView().controlSize(.small)
-            Text("Fetching note text from Capacities…")
-              .font(OtusType.meta)
-              .foregroundStyle(OtusPalette.mutedText)
-          }
-        } else {
-          MarkdownRenderView(
-            markdown: String((partner.bodyMarkdown.isEmpty ? (partner.descriptionText ?? "") : partner.bodyMarkdown).prefix(900))
-          )
-        }
-      } else if !partner.excerpt.isEmpty {
-        Text(partner.excerpt)
-          .font(OtusType.body)
-          .foregroundStyle(Color.primary.opacity(0.8))
-          .lineLimit(2)
-      }
-    }
-    .padding(14)
-    .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(OtusPalette.ochreSoft.opacity(0.75)))
-    .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(OtusPalette.ochreFill.opacity(0.28), lineWidth: 0.75))
   }
 
   // MARK: - Inline Drawers (Rework & Merge into…)
@@ -826,6 +1452,9 @@ struct QueueView: View {
     mergeSearch = ""
     selectedTargetId = nil
     mergeMarkdownDraft = ""
-    showDuplicateFull = false
+    mergeWinnerId = nil
+    expandedCardIds = []
+    showMergeTextEditor = false
+    showTrashPicker = false
   }
 }

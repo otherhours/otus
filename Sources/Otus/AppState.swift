@@ -38,6 +38,7 @@ struct UndoSnapshot {
   let previousDecision: NoteDecision?
   let createdActionIds: [String]
   let restoredAsSkippedRemoved: Bool
+  var extraDecisions: [(noteId: String, previousDecision: NoteDecision?)] = []
 }
 
 @Observable
@@ -346,6 +347,52 @@ final class AppState {
         restoredAsSkippedRemoved: true
       ))
       showToast("Kept \"\(shortTitle(note.title))\"", actionLabel: "Undo") { [weak self] in
+        self?.undoLastAction()
+      }
+    } catch {
+      showToast(error.localizedDescription, warning: true)
+    }
+  }
+
+  func keepBoth(_ first: VaultNote, _ second: VaultNote) {
+    let today = CalendarDay.today()
+    let prevFirst = decisions[first.id]
+    let prevSecond = decisions[second.id]
+    let firstDecision = NoteDecision(
+      noteId: first.id,
+      noteTitle: first.title,
+      noteObjectType: first.objectType,
+      status: .kept,
+      detail: "Kept both (not a duplicate of \"\(second.title)\")",
+      decidedDay: today
+    )
+    let secondDecision = NoteDecision(
+      noteId: second.id,
+      noteTitle: second.title,
+      noteObjectType: second.objectType,
+      status: .kept,
+      detail: "Kept both (not a duplicate of \"\(first.title)\")",
+      decidedDay: today
+    )
+    do {
+      try store.saveDecision(firstDecision)
+      try store.saveDecision(secondDecision)
+      decisions[first.id] = firstDecision
+      decisions[second.id] = secondDecision
+      sessionReviewedCount += 1
+      rebuildQueue()
+      checkDailyGoalMilestone()
+      hydrateUpcomingCandidates()
+
+      pushUndo(UndoSnapshot(
+        label: "Keep Both",
+        noteId: first.id,
+        previousDecision: prevFirst,
+        createdActionIds: [],
+        restoredAsSkippedRemoved: true,
+        extraDecisions: [(noteId: second.id, previousDecision: prevSecond)]
+      ))
+      showToast("Kept both notes", actionLabel: "Undo") { [weak self] in
         self?.undoLastAction()
       }
     } catch {
@@ -1055,6 +1102,12 @@ final class AppState {
     guard let snap = undoStack.popLast() else { return }
     do {
       try store.restoreDecision(snap.previousDecision, for: snap.noteId)
+      for extra in snap.extraDecisions {
+        try store.restoreDecision(extra.previousDecision, for: extra.noteId)
+        if snap.restoredAsSkippedRemoved {
+          skippedIds.remove(extra.noteId)
+        }
+      }
       for actionId in snap.createdActionIds {
         try store.deletePendingAction(id: actionId)
       }
