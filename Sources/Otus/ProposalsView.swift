@@ -44,6 +44,13 @@ struct ProposalsView: View {
             ForEach(visibleProposals) { proposal in
               ProposalCardView(state: state, proposal: proposal)
             }
+            if selectedTab == .review {
+              StarterPromptCardView(
+                mirrorFolderName: state.lastMirrorExportURL?.lastPathComponent,
+                initiallyExpanded: false
+              )
+              .padding(.top, 8)
+            }
           }
         }
       }
@@ -56,9 +63,9 @@ struct ProposalsView: View {
   private var headerRow: some View {
     HStack(alignment: .top, spacing: 16) {
       VStack(alignment: .leading, spacing: 6) {
-        Text("Cursor Proposals")
+        Text("Proposals")
           .font(.system(size: 24, weight: .medium, design: .serif))
-        Text("Air-gap review gate. Export a read-only Markdown mirror for Cursor, then import its proposals JSON here. Nothing touches Pending Changes or Capacities until you approve each item.")
+        Text("Air-gap review gate. Export a read-only Markdown mirror for any AI agent, run the starter prompt below, then import proposals.json here. Nothing touches Pending Changes or Capacities until you approve each item.")
           .font(OtusType.body)
           .foregroundStyle(OtusPalette.mutedText)
           .fixedSize(horizontal: false, vertical: true)
@@ -148,12 +155,21 @@ struct ProposalsView: View {
     VStack(alignment: .leading, spacing: 10) {
       switch selectedTab {
       case .review:
-        Text("No proposals waiting for review.")
-          .font(OtusType.sectionTitle)
-        Text("Export a read-only mirror folder, open it in Cursor Agent to analyze common threads and link gaps, then import proposals/proposals.json back here.")
-          .font(OtusType.body)
-          .foregroundStyle(OtusPalette.mutedText)
-          .fixedSize(horizontal: false, vertical: true)
+        VStack(alignment: .leading, spacing: 18) {
+          VStack(alignment: .leading, spacing: 8) {
+            Text("No proposals waiting for review.")
+              .font(OtusType.sectionTitle)
+            Text("Export a read-only mirror folder, open it in any AI agent with the starter prompt below, then import proposals/proposals.json back here.")
+              .font(OtusType.body)
+              .foregroundStyle(OtusPalette.mutedText)
+              .fixedSize(horizontal: false, vertical: true)
+          }
+
+          StarterPromptCardView(
+            mirrorFolderName: state.lastMirrorExportURL?.lastPathComponent,
+            initiallyExpanded: true
+          )
+        }
       case .reviewed:
         Text("No approved or skipped proposals yet.")
           .font(OtusType.sectionTitle)
@@ -169,6 +185,136 @@ struct ProposalsView: View {
       }
     }
     .padding(.vertical, 24)
+  }
+}
+
+// MARK: - Jump-Start Prompt Card
+
+private struct StarterPromptCardView: View {
+  let mirrorFolderName: String?
+  @State private var selectedTemplate: MirrorPromptTemplate = .commonThreads
+  @State private var isExpanded: Bool
+  @State private var didCopy: Bool = false
+  @State private var resetTask: Task<Void, Never>?
+  @Namespace private var promptNS
+
+  init(mirrorFolderName: String?, initiallyExpanded: Bool) {
+    self.mirrorFolderName = mirrorFolderName
+    self._isExpanded = State(initialValue: initiallyExpanded)
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 14) {
+      HStack(alignment: .center, spacing: 12) {
+        Button {
+          withAnimation(.easeInOut(duration: 0.16)) {
+            isExpanded.toggle()
+          }
+        } label: {
+          HStack(spacing: 8) {
+            Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+              .font(.system(size: 11, weight: .semibold))
+              .foregroundStyle(OtusPalette.mutedText)
+              .frame(width: 12)
+            VStack(alignment: .leading, spacing: 2) {
+              HStack(spacing: 8) {
+                Text("Jump-start prompt")
+                  .font(OtusType.rowTitle)
+                  .foregroundStyle(.primary)
+                if let mirrorFolderName, !mirrorFolderName.isEmpty {
+                  Text(mirrorFolderName)
+                    .font(OtusType.metaStrong)
+                    .foregroundStyle(OtusPalette.mossText)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(Capsule().fill(OtusPalette.mossSoft))
+                }
+              }
+              Text("Open your exported mirror folder in any AI agent and paste this prompt.")
+                .font(OtusType.meta)
+                .foregroundStyle(OtusPalette.mutedText)
+            }
+          }
+          .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+
+        Spacer(minLength: 12)
+
+        OtusActionPill(
+          title: didCopy ? "Copied" : "Copy Prompt",
+          icon: didCopy ? "checkmark" : "doc.on.doc",
+          tint: didCopy ? OtusPalette.mossFill : nil
+        ) {
+          copyPrompt()
+        }
+      }
+
+      if isExpanded {
+        OtusSlidingTabs(
+          options: MirrorPromptTemplate.allCases,
+          selection: $selectedTemplate,
+          label: { $0.label },
+          namespace: promptNS,
+          idPrefix: "starter-prompt"
+        )
+
+        Text(selectedTemplate.summary)
+          .font(OtusType.meta)
+          .foregroundStyle(OtusPalette.mutedText)
+          .fixedSize(horizontal: false, vertical: true)
+
+        Text(selectedTemplate.starterPrompt)
+          .font(OtusType.mono)
+          .foregroundStyle(.primary)
+          .textSelection(.enabled)
+          .lineSpacing(3)
+          .fixedSize(horizontal: false, vertical: true)
+          .padding(14)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .background(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+              .fill(OtusPalette.subtleFill)
+          )
+          .overlay(
+            RoundedRectangle(cornerRadius: 9, style: .continuous)
+              .strokeBorder(OtusPalette.hairline, lineWidth: 0.75)
+          )
+
+        Text("Also saved in your mirror as \(selectedTemplate.relativePath) with full rules in AGENTS.md.")
+          .font(OtusType.meta)
+          .foregroundStyle(OtusPalette.mutedText)
+      }
+    }
+    .padding(16)
+    .frame(maxWidth: .infinity, alignment: .leading)
+    .background(
+      RoundedRectangle(cornerRadius: 12, style: .continuous)
+        .fill(OtusPalette.elevatedSurface)
+    )
+    .overlay(
+      RoundedRectangle(cornerRadius: 12, style: .continuous)
+        .strokeBorder(OtusPalette.hairline, lineWidth: 0.75)
+    )
+    .onDisappear {
+      resetTask?.cancel()
+    }
+  }
+
+  private func copyPrompt() {
+    let pasteboard = NSPasteboard.general
+    pasteboard.clearContents()
+    pasteboard.setString(selectedTemplate.starterPrompt, forType: .string)
+
+    didCopy = true
+    resetTask?.cancel()
+    resetTask = Task {
+      try? await Task.sleep(for: .seconds(1.8))
+      guard !Task.isCancelled else { return }
+      await MainActor.run {
+        didCopy = false
+      }
+    }
   }
 }
 
@@ -554,13 +700,13 @@ struct ExportMirrorSheet: View {
   var body: some View {
     VStack(alignment: .leading, spacing: 18) {
       HStack {
-        Text("Export Cursor Mirror")
+        Text("Export Mirror")
           .font(.system(size: 18, weight: .semibold, design: .rounded))
         Spacer()
         OtusActionPill(title: "Cancel") { dismiss() }
       }
 
-      Text("Writes a disposable, read-only Markdown folder with _index.md, _graph.json, .cursor/rules, and prompt templates. Open that folder in Cursor to generate proposals safely.")
+      Text("Writes a disposable, read-only Markdown folder with _index.md, _graph.json, AGENTS.md, and prompt templates. Open that folder in any AI agent to generate proposals safely.")
         .font(OtusType.body)
         .foregroundStyle(OtusPalette.mutedText)
         .fixedSize(horizontal: false, vertical: true)
@@ -570,7 +716,7 @@ struct ExportMirrorSheet: View {
       VStack(alignment: .leading, spacing: 14) {
         toggleRow(
           title: "Include Daily Notes",
-          subtitle: "Daily logs are off by default so Cursor focuses on evergreen notes.",
+          subtitle: "Daily logs are off by default so analysis focuses on evergreen notes.",
           isOn: $includeDailyNotes
         )
 

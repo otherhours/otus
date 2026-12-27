@@ -570,7 +570,7 @@ public struct PendingActionGroup: Identifiable, Equatable, Sendable {
   }
 }
 
-// MARK: - Cursor Proposals & Mirror Export Models
+// MARK: - Proposals & Mirror Export Models
 
 public enum ProposalKind: String, Codable, CaseIterable, Sendable {
   case appendSection = "append_section"

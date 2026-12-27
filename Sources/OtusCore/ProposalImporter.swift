@@ -1,7 +1,7 @@
 import CoreFoundation
 import Foundation
 
-/// Parses and validates external JSON proposal batches (for example produced by Cursor from an
+/// Parses and validates external JSON proposal batches (for example produced by an AI agent from an
 /// Otus mirror) against the active local vault mirror before any user review or Capacities write.
 public enum ProposalImporter {
   public enum ProposalImportError: Error, LocalizedError {

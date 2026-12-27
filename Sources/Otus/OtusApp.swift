@@ -33,7 +33,7 @@ struct OtusApp: App {
 
         Divider()
 
-        Button("Export Cursor Mirror…") {
+        Button("Export Mirror…") {
           appState.showExportMirrorSheet = true
         }
         .keyboardShortcut("e", modifiers: [.command, .shift])

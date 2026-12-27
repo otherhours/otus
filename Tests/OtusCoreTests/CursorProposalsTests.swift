@@ -335,13 +335,11 @@ final class CursorProposalsTests: XCTestCase {
     let expectedFiles = [
       "_index.md",
       "_graph.json",
-      ".cursor/rules/otus-analyst.mdc",
+      "AGENTS.md",
       "prompts/common-threads.md",
       "prompts/orphan-links.md",
       "prompts/contradictions-stale.md",
       "prompts/distill-dailies.md",
-      ".cursorignore",
-      ".cursorindexingignore",
       "proposals/README.md",
       "proposals/proposals.json",
     ]
@@ -352,19 +350,44 @@ final class CursorProposalsTests: XCTestCase {
       )
     }
 
+    let removedCursorPaths = [
+      ".cursor",
+      ".cursor/rules/otus-analyst.mdc",
+      ".cursorignore",
+      ".cursorindexingignore",
+    ]
+    for rel in removedCursorPaths {
+      XCTAssertFalse(
+        fm.fileExists(atPath: workDir.appendingPathComponent(rel).path),
+        "Unexpected Cursor-specific file present: \(rel)"
+      )
+    }
+
     let indexText = try String(contentsOf: workDir.appendingPathComponent("_index.md"), encoding: .utf8)
     XCTAssertTrue(indexText.contains("Systems Architecture Hub"))
     XCTAssertTrue(indexText.contains("Unhydrated notes skipped | 1"))
     XCTAssertTrue(indexText.contains("Weblink bodies redacted | 1"))
 
-    let ruleText = try String(contentsOf: workDir.appendingPathComponent(".cursor/rules/otus-analyst.mdc"), encoding: .utf8)
+    let ruleText = try String(contentsOf: workDir.appendingPathComponent("AGENTS.md"), encoding: .utf8)
     XCTAssertTrue(ruleText.contains("proposals/proposals.json"))
+    XCTAssertFalse(ruleText.contains("alwaysApply"))
+    XCTAssertFalse(ruleText.localizedCaseInsensitiveContains("cursor"))
 
-    let ignoreText = try String(contentsOf: workDir.appendingPathComponent(".cursorignore"), encoding: .utf8)
-    XCTAssertFalse(ignoreText.contains("proposals/"))
+    let proposalsReadmeText = try String(contentsOf: workDir.appendingPathComponent("proposals/README.md"), encoding: .utf8)
+    XCTAssertTrue(proposalsReadmeText.contains("AGENTS.md"))
+    XCTAssertFalse(proposalsReadmeText.localizedCaseInsensitiveContains("cursor"))
 
-    let indexingIgnoreText = try String(contentsOf: workDir.appendingPathComponent(".cursorindexingignore"), encoding: .utf8)
-    XCTAssertTrue(indexingIgnoreText.contains("proposals/"))
+    for template in MirrorPromptTemplate.allCases {
+      let promptText = try String(contentsOf: workDir.appendingPathComponent(template.relativePath), encoding: .utf8)
+      XCTAssertTrue(promptText.contains("AGENTS.md"), "\(template.relativePath) should reference AGENTS.md")
+      XCTAssertFalse(promptText.localizedCaseInsensitiveContains("cursor"), "\(template.relativePath) should be tool-agnostic")
+
+      let starter = template.starterPrompt
+      XCTAssertTrue(starter.contains("AGENTS.md"), "Starter prompt for \(template.rawValue) should reference AGENTS.md")
+      XCTAssertTrue(starter.contains(template.relativePath), "Starter prompt for \(template.rawValue) should reference \(template.relativePath)")
+      XCTAssertTrue(starter.contains("proposals/proposals.json"), "Starter prompt for \(template.rawValue) should reference proposals/proposals.json")
+      XCTAssertFalse(starter.localizedCaseInsensitiveContains("cursor"), "Starter prompt for \(template.rawValue) should be tool-agnostic")
+    }
 
     // Validate _graph.json shape and filtering
     let graphData = try Data(contentsOf: workDir.appendingPathComponent("_graph.json"))

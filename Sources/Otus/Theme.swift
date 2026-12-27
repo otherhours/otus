@@ -391,7 +391,7 @@ struct KeyboardShortcutsSheet: View {
     ("O", "Open current note directly in Capacities desktop"),
     ("⌘Z", "Undo last decision"),
     ("⌘1 – ⌘4", "Switch between Queue, Proposals, Pending, and Done"),
-    ("⇧⌘E", "Export Cursor Mirror"),
+    ("⇧⌘E", "Export Mirror"),
     ("⇧⌘I", "Import Proposals JSON"),
     ("⌘R", "Sync incremental updates from Capacities"),
     ("⇧⌘S", "Push pending changes to Capacities"),
