@@ -43,6 +43,13 @@ APP_POS_X=186
 APP_POS_Y=212
 APPS_POS_X=474
 APPS_POS_Y=212
+# Large positive coordinates keep hidden metadata items outside the 660x440 viewport when
+# AppleShowAllFiles is enabled. Avoid negative coordinates: Finder shifts the entire icon
+# coordinate origin positive to compensate, pushing Otus.app and Applications off-screen.
+HIDDEN_BG_POS_X=1000
+HIDDEN_BG_POS_Y=1000
+HIDDEN_ICON_POS_X=1200
+HIDDEN_ICON_POS_Y=1000
 
 if [[ ! -d "$APP_PATH" ]]; then
   echo "error: missing app bundle at $APP_PATH (run ./scripts/build.sh first)" >&2
@@ -102,8 +109,18 @@ fi
 MOUNT_NAME="$(basename "$MOUNT_DIR")"
 echo "Mounted at $MOUNT_DIR"
 
-# Hide .background before Finder reads it for the background picture.
-chflags hidden "$MOUNT_DIR/.background" || true
+# Stage .VolumeIcon.icns before Finder runs so both hidden items can be pinned off-canvas
+# in .DS_Store. Temporarily unhide them during AppleScript so positioning works even on
+# CI runners where Finder's AppleShowAllFiles default is false.
+if [[ -f "$ICON_SRC" ]]; then
+  cp "$ICON_SRC" "$MOUNT_DIR/.VolumeIcon.icns"
+fi
+if [[ "${SKIP_FINDER:-0}" != "1" ]]; then
+  chflags nohidden "$MOUNT_DIR/.background" 2>/dev/null || true
+  if [[ -f "$MOUNT_DIR/.VolumeIcon.icns" ]]; then
+    chflags nohidden "$MOUNT_DIR/.VolumeIcon.icns" 2>/dev/null || true
+  fi
+fi
 
 # Ensure no stray .fseventsd or Trash clutter if created.
 chmod -Rf go-w "$MOUNT_DIR" >/dev/null 2>&1 || true
@@ -136,6 +153,12 @@ with timeout of 120 seconds
 
       set position of item "${APP_NAME}.app" of container window to {$APP_POS_X, $APP_POS_Y}
       set position of item "Applications" of container window to {$APPS_POS_X, $APPS_POS_Y}
+      try
+        set position of item ".background" of container window to {$HIDDEN_BG_POS_X, $HIDDEN_BG_POS_Y}
+      end try
+      try
+        set position of item ".VolumeIcon.icns" of container window to {$HIDDEN_ICON_POS_X, $HIDDEN_ICON_POS_Y}
+      end try
 
       try
         set extension hidden of item "${APP_NAME}.app" to true
@@ -149,6 +172,12 @@ with timeout of 120 seconds
       set the bounds of container window to {$WIN_LEFT, $WIN_TOP, $WIN_RIGHT, $WIN_BOTTOM}
       set position of item "${APP_NAME}.app" of container window to {$APP_POS_X, $APP_POS_Y}
       set position of item "Applications" of container window to {$APPS_POS_X, $APPS_POS_Y}
+      try
+        set position of item ".background" of container window to {$HIDDEN_BG_POS_X, $HIDDEN_BG_POS_Y}
+      end try
+      try
+        set position of item ".VolumeIcon.icns" of container window to {$HIDDEN_ICON_POS_X, $HIDDEN_ICON_POS_Y}
+      end try
       update without registering applications
       delay 2
     end tell
@@ -182,12 +211,52 @@ if [[ "${SKIP_FINDER:-0}" != "1" ]]; then
   osascript -e "tell application \"Finder\" to close window of disk \"$MOUNT_NAME\"" >/dev/null 2>&1 || true
 fi
 
-if [[ -f "$ICON_SRC" ]]; then
+# Re-stage .VolumeIcon.icns if Finder removed it during `update without registering applications`,
+# then hide internal metadata files and apply SetFile -a C after Finder finishes so macOS
+# does not clear the custom icon attribute.
+if [[ -f "$ICON_SRC" && ! -f "$MOUNT_DIR/.VolumeIcon.icns" ]]; then
   cp "$ICON_SRC" "$MOUNT_DIR/.VolumeIcon.icns"
+fi
+if [[ -d "$MOUNT_DIR/.background" ]]; then
+  chflags hidden "$MOUNT_DIR/.background" || true
+fi
+if [[ -f "$MOUNT_DIR/.VolumeIcon.icns" ]]; then
   chflags hidden "$MOUNT_DIR/.VolumeIcon.icns" || true
   if [[ -x /usr/bin/SetFile ]]; then
     /usr/bin/SetFile -a C "$MOUNT_DIR" || true
   fi
+fi
+
+# Ensure any existing Iloc records for hidden metadata files stay off-canvas in .DS_Store
+# (in-place 8-byte update of signed int32 x,y; avoids touching Buddy B-tree structure).
+if [[ "${SKIP_FINDER:-0}" != "1" && -f "$MOUNT_DIR/.DS_Store" ]]; then
+  python3 - "$MOUNT_DIR/.DS_Store" "$HIDDEN_BG_POS_X" "$HIDDEN_BG_POS_Y" "$HIDDEN_ICON_POS_X" "$HIDDEN_ICON_POS_Y" <<'PY'
+import pathlib, struct, sys
+
+ds_path = pathlib.Path(sys.argv[1])
+bx, by, ix, iy = (int(v) for v in sys.argv[2:6])
+data = bytearray(ds_path.read_bytes())
+
+targets = {
+    ".background": (bx, by),
+    ".VolumeIcon.icns": (ix, iy),
+}
+changed = False
+for name, (tx, ty) in targets.items():
+    encoded = struct.pack(">I", len(name)) + name.encode("utf-16be") + b"Ilocblob" + struct.pack(">I", 16)
+    pos = data.find(encoded)
+    if pos == -1:
+        continue
+    xy_off = pos + len(encoded)
+    cur_x, cur_y = struct.unpack(">ii", data[xy_off:xy_off + 8])
+    if (cur_x, cur_y) != (tx, ty):
+        data[xy_off:xy_off + 8] = struct.pack(">ii", tx, ty)
+        changed = True
+        print(f"Pinned hidden item {name} in .DS_Store: ({cur_x}, {cur_y}) -> ({tx}, {ty})")
+
+if changed:
+    ds_path.write_bytes(data)
+PY
 fi
 
 # Prevent HFS+ journal/fsevents bloat inside the read-only image.

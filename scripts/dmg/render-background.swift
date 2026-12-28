@@ -14,8 +14,12 @@ let logicalHeight: CGFloat = 440
 // Shared layout coordinates (top-left origin, matching Finder AppleScript).
 let leftIconCenter = CGPoint(x: 186, y: 212)
 let rightIconCenter = CGPoint(x: 474, y: 212)
-let pedestalSize: CGFloat = 132
-let pedestalRadius: CGFloat = 29
+let pedestalSize: CGFloat = 118
+let pedestalRadius: CGFloat = 26
+// Finder draws 13pt icon labels ~13pt below the 112pt icon box (y≈281..293 at centerY=212).
+// Center the 23pt nameplate pills on the label band while keeping 4pt clear below the pedestals (y=271).
+let labelPillTop: CGFloat = leftIconCenter.y + 63
+let labelPillHeight: CGFloat = 23
 
 func color(_ hex: UInt32, alpha: CGFloat = 1.0) -> NSColor {
   let r = CGFloat((hex >> 16) & 0xFF) / 255.0
@@ -370,14 +374,14 @@ func render(scale: CGFloat) -> NSBitmapImageRep {
   rightDash.stroke()
   ctx.restoreGState()
 
-  // Mid-tone warm ceramic stone nameplate pills beneath pedestals.
-  // Finder always draws near-black labels in Light Mode and white labels in Dark Mode
-  // with no API to override label color on custom DMG backgrounds.
-  // #7F7B74 keeps both dark (~4.5:1) and white (~4.2:1) labels crisp.
+  // Mid-tone warm ceramic stone nameplate pills behind Finder's icon labels.
+  // With custom background pictures Finder can render near-black labels even in Dark Mode
+  // (observed rgb(2,0,0) when backgroundColor defaults to white) or white labels in Dark Mode.
+  // #7F7B74 keeps both dark (~4.9:1) and white (~4.25:1) labels crisp.
   for center in [leftIconCenter, rightIconCenter] {
     let pillW: CGFloat = center == leftIconCenter ? 76 : 112
-    let labelPill = topDownRect(center.x - pillW / 2.0, 286, pillW, 24)
-    let lp = NSBezierPath(roundedRect: labelPill, xRadius: 12, yRadius: 12)
+    let labelPill = topDownRect(center.x - pillW / 2.0, labelPillTop, pillW, labelPillHeight)
+    let lp = NSBezierPath(roundedRect: labelPill, xRadius: labelPillHeight / 2.0, yRadius: labelPillHeight / 2.0)
     color(0x7F7B74, alpha: 0.96).setFill()
     lp.fill()
     color(0xFFFFFF, alpha: 0.16).setStroke()
