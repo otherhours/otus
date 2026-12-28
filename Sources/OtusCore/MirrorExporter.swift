@@ -588,6 +588,7 @@ public enum MirrorExporter {
     switch status {
     case .kept: return "kept"
     case .rework: return "rework"
+    case .skipped: return "skipped"
     default: return "none"
     }
   }

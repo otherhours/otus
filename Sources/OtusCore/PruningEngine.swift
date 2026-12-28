@@ -133,12 +133,139 @@ public enum PruningEngine {
     return counts
   }
 
+  /// Filters and sorts an already-built queue deterministically for the Overview/Focus UI.
+  /// Search is case- and diacritic-insensitive across title, type, tags, reason, excerpt,
+  /// domain, and duplicate partner title. Reads live metadata from `notesById` when provided.
+  public static func filterAndSortQueue(
+    _ candidates: [QueueCandidate],
+    query: String,
+    sort: QueueSortOrder,
+    notesById: [String: VaultNote] = [:],
+    today: CalendarDay = .today()
+  ) -> [QueueCandidate] {
+    let foldedQuery = query
+      .trimmingCharacters(in: .whitespacesAndNewlines)
+      .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+    let terms = foldedQuery
+      .split(whereSeparator: { $0.isWhitespace })
+      .map(String.init)
+
+    var result = terms.isEmpty
+      ? candidates
+      : candidates.filter { matchesQuery($0, terms: terms, notesById: notesById) }
+
+    result.sort { lhs, rhs in
+      let lhsNote = notesById[lhs.note.id] ?? lhs.note
+      let rhsNote = notesById[rhs.note.id] ?? rhs.note
+
+      switch sort {
+      case .priority:
+        let lBucket = (lhs.priorityScore * 100.0).rounded()
+        let rBucket = (rhs.priorityScore * 100.0).rounded()
+        if lBucket != rBucket { return lBucket > rBucket }
+
+      case .oldest:
+        let lAge = lhsNote.knownAgeDays(on: today)
+        let rAge = rhsNote.knownAgeDays(on: today)
+        if lAge != rAge {
+          switch (lAge, rAge) {
+          case let (l?, r?): return l > r
+          case (_?, nil): return true
+          case (nil, _?): return false
+          case (nil, nil): break
+          }
+        }
+
+      case .newest:
+        let lAge = lhsNote.knownAgeDays(on: today)
+        let rAge = rhsNote.knownAgeDays(on: today)
+        if lAge != rAge {
+          switch (lAge, rAge) {
+          case let (l?, r?): return l < r
+          case (_?, nil): return true
+          case (nil, _?): return false
+          case (nil, nil): break
+          }
+        }
+
+      case .fewestWords:
+        if lhsNote.hasLoadedBody != rhsNote.hasLoadedBody {
+          return lhsNote.hasLoadedBody
+        }
+        if lhsNote.wordCount != rhsNote.wordCount {
+          return lhsNote.wordCount < rhsNote.wordCount
+        }
+
+      case .title:
+        break
+
+      case .flag:
+        let lRank = flagSortRank(lhs.flag)
+        let rRank = flagSortRank(rhs.flag)
+        if lRank != rRank { return lRank < rRank }
+        let lBucket = (lhs.priorityScore * 100.0).rounded()
+        let rBucket = (rhs.priorityScore * 100.0).rounded()
+        if lBucket != rBucket { return lBucket > rBucket }
+
+      case .type:
+        let typeOrder = lhsNote.objectType.localizedCaseInsensitiveCompare(rhsNote.objectType)
+        if typeOrder != .orderedSame { return typeOrder == .orderedAscending }
+        if lhsNote.objectType != rhsNote.objectType { return lhsNote.objectType < rhsNote.objectType }
+        let lBucket = (lhs.priorityScore * 100.0).rounded()
+        let rBucket = (rhs.priorityScore * 100.0).rounded()
+        if lBucket != rBucket { return lBucket > rBucket }
+      }
+
+      let titleOrder = lhsNote.title.localizedCaseInsensitiveCompare(rhsNote.title)
+      if titleOrder != .orderedSame { return titleOrder == .orderedAscending }
+      if lhsNote.title != rhsNote.title { return lhsNote.title < rhsNote.title }
+      return lhs.note.id < rhs.note.id
+    }
+
+    return result
+  }
+
+  private static func matchesQuery(
+    _ candidate: QueueCandidate,
+    terms: [String],
+    notesById: [String: VaultNote]
+  ) -> Bool {
+    let note = notesById[candidate.note.id] ?? candidate.note
+    let partnerTitle = candidate.duplicatePartnerId.flatMap { notesById[$0]?.title }
+      ?? candidate.duplicatePartnerTitle
+      ?? ""
+    let haystack = ([
+      note.title,
+      note.objectType,
+      candidate.reason,
+      note.excerpt,
+      note.domain ?? "",
+      partnerTitle,
+    ] + note.tags)
+      .joined(separator: "\n")
+      .folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+    return terms.allSatisfy { haystack.contains($0) }
+  }
+
+  private static func flagSortRank(_ flag: QueueFlag) -> Int {
+    switch flag {
+    case .duplicate: return 0
+    case .shortNote: return 1
+    case .oldBookmark: return 2
+    case .oldUnlinked: return 3
+    case .unreviewedDaily: return 4
+    case .oldDaily: return 5
+    case .review: return 6
+    }
+  }
+
   private static func isEligible(
     _ note: VaultNote,
     decisions: [String: NoteDecision],
     skippedIds: Set<String>
   ) -> Bool {
-    guard decisions[note.id] == nil else { return false }
+    // Excludes persisted decisions (including `.skipped`) from queue & active duplicate pairs.
+    if decisions[note.id] != nil { return false }
     guard !skippedIds.contains(note.id) else { return false }
     guard !ignoredTypes.contains(note.objectType) else { return false }
     guard !note.isCompletedTask else { return false }

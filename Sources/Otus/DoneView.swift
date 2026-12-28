@@ -69,9 +69,13 @@ struct DoneView: View {
           VStack(alignment: .leading, spacing: 6) {
             Text("No \(selectedStatus.label.lowercased()) notes yet.")
               .font(OtusType.sectionTitle)
-            Text("Review notes in Queue to build this list.")
-              .font(OtusType.body)
-              .foregroundStyle(OtusPalette.mutedText)
+            Text(
+              selectedStatus == .skipped
+                ? "Skipped notes stay out of Queue across restarts until you put them back."
+                : "Review notes in Queue to build this list."
+            )
+            .font(OtusType.body)
+            .foregroundStyle(OtusPalette.mutedText)
           }
           .frame(maxWidth: .infinity, alignment: .leading)
           .padding(32)
@@ -133,6 +137,13 @@ struct DoneView: View {
     }()
 
     return HStack(spacing: 12) {
+      if decision.status == .skipped {
+        Image(systemName: "forward.circle")
+          .font(.system(size: 13))
+          .foregroundStyle(OtusPalette.mutedText)
+          .accessibilityHidden(true)
+      }
+
       OtusTypeChip(objectType: decision.noteObjectType)
 
       VStack(alignment: .leading, spacing: 2) {

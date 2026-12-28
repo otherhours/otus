@@ -520,9 +520,48 @@ public struct QueueCandidate: Identifiable, Hashable, Sendable {
   }
 }
 
+public enum QueueViewMode: String, CaseIterable, Identifiable, Sendable {
+  case overview
+  case focus
+
+  public var id: String { rawValue }
+
+  public var label: String {
+    switch self {
+    case .overview: return "Overview"
+    case .focus: return "Focus"
+    }
+  }
+}
+
+public enum QueueSortOrder: String, CaseIterable, Identifiable, Sendable {
+  case priority
+  case oldest
+  case newest
+  case fewestWords
+  case title
+  case flag
+  case type
+
+  public var id: String { rawValue }
+
+  public var label: String {
+    switch self {
+    case .priority: return "Priority"
+    case .oldest: return "Oldest first"
+    case .newest: return "Newest first"
+    case .fewestWords: return "Fewest words"
+    case .title: return "Title"
+    case .flag: return "Flag"
+    case .type: return "Type"
+    }
+  }
+}
+
 public enum NoteDecisionStatus: String, Codable, CaseIterable, Identifiable, Sendable {
   case kept
   case rework
+  case skipped
   case merged
   case trashed
 
@@ -532,6 +571,7 @@ public enum NoteDecisionStatus: String, Codable, CaseIterable, Identifiable, Sen
     switch self {
     case .kept: return "Kept"
     case .rework: return "Needs Rework"
+    case .skipped: return "Skipped"
     case .merged: return "Merged"
     case .trashed: return "Trashed"
     }
