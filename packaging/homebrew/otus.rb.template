@@ -1,0 +1,48 @@
+# TEMPLATE ONLY — not yet published to the public `otherhours/homebrew-tap`
+# while `otherhours/otus` remains private.
+#
+# When `otherhours/otus` is made public:
+#   1. Copy this file to `Casks/otus.rb` in `otherhours/homebrew-tap`.
+#   2. Set repository variable `HOMEBREW_TAP_ENABLED=true` on `otherhours/otus`.
+#   3. Ensure `HOMEBREW_TAP_TOKEN` secret is configured so release.yml can bump it.
+#
+# Seeded from published release v0.1.1 (Otus-0.1.1-arm64.dmg).
+
+cask "otus" do
+  version "0.1.1"
+  sha256 "f31ad138d16b8ed6c3eac6a5962bc109ca8608343d711bdd3c24f044d908594b"
+
+  url "https://github.com/otherhours/otus/releases/download/v#{version}/Otus-#{version}-arm64.dmg"
+  name "Otus"
+  desc "Local-first macOS companion for curating your Capacities library"
+  homepage "https://github.com/otherhours/otus"
+
+  livecheck do
+    url :url
+    strategy :github_latest
+  end
+
+  depends_on macos: ">= :tahoe"
+  depends_on arch: :arm64
+
+  app "Otus.app"
+
+  # Otus is App Sandboxed (com.otherhours.otus), so its SQLite mirror lives at
+  # ~/Library/Containers/com.otherhours.otus/Data/Library/Application Support/Otus/otus.sqlite.
+  # Your Capacities API token is stored in macOS Keychain and is not removed here.
+  zap trash: [
+    "~/Library/Application Scripts/com.otherhours.otus",
+    "~/Library/Containers/com.otherhours.otus",
+  ]
+
+  caveats <<~EOS
+    Otus is ad-hoc signed and not notarized with an Apple Developer ID.
+    If macOS Gatekeeper blocks the first launch, either run:
+      xattr -cr /Applications/Otus.app
+    or open System Settings → Privacy & Security and click Open Anyway.
+
+    Otus does not check for updates in-app. Check and update with:
+      brew update && brew outdated --cask otus
+      brew upgrade --cask otus
+  EOS
+end
