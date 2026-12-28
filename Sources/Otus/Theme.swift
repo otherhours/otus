@@ -53,8 +53,8 @@ enum OtusPalette {
 
   static let hoverFill = Color(nsColor: NSColor(name: nil) { appearance in
     appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-      ? NSColor(white: 1.0, alpha: 0.048)
-      : NSColor(white: 0.0, alpha: 0.036)
+      ? NSColor(white: 1.0, alpha: 0.095)
+      : NSColor(white: 0.0, alpha: 0.075)
   })
 
   static let hairline = Color(nsColor: NSColor(name: nil) { appearance in
@@ -72,7 +72,7 @@ enum OtusPalette {
   // Botanical Moss (Workbench, Tending, Primary Commit)
   static let mossFill = Color(nsColor: NSColor(name: nil) { appearance in
     appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-      ? NSColor(srgbRed: 0.22, green: 0.56, blue: 0.39, alpha: 1.0)
+      ? NSColor(srgbRed: 0.149, green: 0.392, blue: 0.275, alpha: 1.0) // #266446 (AA >= 7:1 w/ white)
       : NSColor(srgbRed: 0.153, green: 0.365, blue: 0.259, alpha: 1.0) // #275D42
   })
 
@@ -202,7 +202,7 @@ struct OtusActionPill: View {
           .font(OtusType.control)
         if let keyHint {
           Text(keyHint)
-            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+            .font(.system(size: 12, weight: .semibold, design: .monospaced))
             .padding(.horizontal, 5)
             .padding(.vertical, 1.5)
             .background(
@@ -238,7 +238,7 @@ struct OtusActionPill: View {
     if disabled { return OtusPalette.subtleFill }
     if let tint { return isHovered ? tint.opacity(0.9) : tint }
     if let softTint { return isHovered ? softTint.opacity(0.85) : softTint }
-    return isHovered ? OtusPalette.hoverFill.opacity(2.0) : OtusPalette.subtleFill
+    return isHovered ? OtusPalette.hoverFill : OtusPalette.subtleFill
   }
 }
 
@@ -386,11 +386,12 @@ struct KeyboardShortcutsSheet: View {
     ("K", "Keep note as-is (hide from Queue)"),
     ("R", "Mark Needs Rework (optional note + open in Capacities)"),
     ("M", "Merge note into another existing note"),
+    ("⌘↩", "Confirm Merge & Trash"),
     ("Space", "Skip note for later"),
     ("⌫", "Queue note for recoverable Capacities Trash"),
     ("O", "Open current note directly in Capacities desktop"),
     ("1 / 2", "Open note A or B in Capacities (duplicate comparison)"),
-    ("⌘Z", "Undo last decision"),
+    ("⌘Z", "Undo last decision (or text edit inside inputs)"),
     ("⌘1 – ⌘4", "Switch between Queue, Proposals, Pending, and Done"),
     ("⇧⌘E", "Export Mirror"),
     ("⇧⌘I", "Import Proposals JSON"),
@@ -400,6 +401,7 @@ struct KeyboardShortcutsSheet: View {
     ("⇧⌘D", "Reveal Local SQLite Folder"),
     ("⌘F", "Search inside Done"),
     ("⌃⌘S", "Show or hide sidebar"),
+    ("⌘/", "Keyboard Shortcuts"),
     ("Esc", "Close open Rework or Merge panel"),
   ]
 

@@ -52,6 +52,7 @@ final class AppState {
   private var storeContextGeneration = UUID()
   private var warmCacheTask: Task<Void, Never>? = nil
   private var warmCacheGeneration: UUID? = nil
+  private var duplicateRefreshTask: Task<Void, Never>? = nil
 
   // Persistent DB Warning (shown as a non-dismissible banner when disk SQLite fails to open)
   var databaseFallbackWarning: String? = nil
@@ -281,7 +282,8 @@ final class AppState {
 
   func loadFromLocalSQLiteCache(
     preserveOrder: Bool = false,
-    reloadDecisionsAndActions: Bool = false
+    reloadDecisionsAndActions: Bool = false,
+    recomputeDuplicates: Bool = true
   ) {
     guard !isSampleMode else { return }
     do {
@@ -312,8 +314,13 @@ final class AppState {
       )
       notes = cached
       notesById = Dictionary(uniqueKeysWithValues: cached.map { ($0.id, $0) })
-      duplicates = VaultLoader.detectLikelyDuplicates(in: cached)
+      if recomputeDuplicates {
+        duplicates = VaultLoader.detectLikelyDuplicates(in: cached)
+      }
       rebuildQueue(preserveOrder: preserveOrder)
+      if recomputeDuplicates == false {
+        scheduleDuplicateRefresh(delayMs: 400)
+      }
       hydrateUpcomingCandidates()
     } catch {
       showToast("Cache load error: \(error.localizedDescription)", warning: true)
@@ -1380,7 +1387,12 @@ final class AppState {
        !spaceId.isEmpty,
        UUID(uuidString: noteId) != nil,
        let deepURL = URL(string: "capacities://\(spaceId)/\(noteId)") {
-      NSWorkspace.shared.open(deepURL)
+      if NSWorkspace.shared.open(deepURL) {
+        return
+      }
+      NSPasteboard.general.clearContents()
+      NSPasteboard.general.setString(noteId, forType: .string)
+      showToast("Couldn't open Capacities desktop (is it installed?) — copied note ID instead", warning: true)
       return
     }
     NSPasteboard.general.clearContents()
@@ -1498,6 +1510,8 @@ final class AppState {
   }
 
   private func resetTransientStateForSpaceChange() {
+    duplicateRefreshTask?.cancel()
+    duplicateRefreshTask = nil
     undoStack.removeAll()
     skippedIds.removeAll()
     hydratingNoteIds.removeAll()
@@ -1589,8 +1603,39 @@ final class AppState {
   }
 
   func syncPendingToCapacities() {
-    guard !isSyncingPending else { return }
+    runPendingSync(actions: pendingActions)
+  }
+
+  func retryFailedPending() {
     let pending = pendingActions
+    let failedPairIds = Set(
+      pending
+        .filter { !($0.lastError ?? "").isEmpty }
+        .compactMap(\.pairGroupId)
+    )
+    let retryTargets = pending.filter {
+      !($0.lastError ?? "").isEmpty
+        || ($0.pairGroupId.map { failedPairIds.contains($0) } ?? false)
+    }
+    guard !retryTargets.isEmpty else {
+      showToast("No failed changes to retry.")
+      return
+    }
+    runPendingSync(actions: retryTargets)
+  }
+
+  func clearSyncedPendingActions() {
+    do {
+      try store.clearSyncedPendingActions(forSpaceId: isSampleMode ? nil : currentSpaceId)
+      reloadState()
+      showToast("Cleared synced history")
+    } catch {
+      showToast("Could not clear synced history: \(error.localizedDescription)", warning: true)
+    }
+  }
+
+  private func runPendingSync(actions pending: [PendingAction]) {
+    guard !isSyncingPending else { return }
     guard !pending.isEmpty else { return }
 
     guard vaultSource?.kind == .capacitiesAPI,
@@ -1714,7 +1759,7 @@ final class AppState {
             self.warmCacheProgress = progress
             if progress.completed > 0 && progress.completed % 10 == 0
                 && !self.isSampleMode && !self.isSyncingIndex && !self.isSyncingPending {
-              self.loadFromLocalSQLiteCache(preserveOrder: true)
+              self.loadFromLocalSQLiteCache(preserveOrder: true, recomputeDuplicates: false)
             }
           }
         }
@@ -1723,7 +1768,8 @@ final class AppState {
         self.isWarmingCache = false
         self.warmCacheProgress = nil
         if !self.isSampleMode && !self.isSyncingIndex && !self.isSyncingPending {
-          self.loadFromLocalSQLiteCache(preserveOrder: true)
+          self.loadFromLocalSQLiteCache(preserveOrder: true, recomputeDuplicates: false)
+          self.scheduleDuplicateRefresh(delayMs: 250)
         }
         self.showToast("Cached \(count) notes locally for instant reading")
       } catch is CancellationError {
@@ -1732,7 +1778,8 @@ final class AppState {
         self.isWarmingCache = false
         self.warmCacheProgress = nil
         if !self.isSampleMode && !self.isSyncingIndex && !self.isSyncingPending {
-          self.loadFromLocalSQLiteCache(preserveOrder: true)
+          self.loadFromLocalSQLiteCache(preserveOrder: true, recomputeDuplicates: false)
+          self.scheduleDuplicateRefresh(delayMs: 250)
         }
         self.showToast("Paused background caching")
       } catch {
@@ -1741,7 +1788,8 @@ final class AppState {
         self.isWarmingCache = false
         self.warmCacheProgress = nil
         if !self.isSampleMode && !self.isSyncingIndex && !self.isSyncingPending {
-          self.loadFromLocalSQLiteCache(preserveOrder: true)
+          self.loadFromLocalSQLiteCache(preserveOrder: true, recomputeDuplicates: false)
+          self.scheduleDuplicateRefresh(delayMs: 250)
         }
         self.showToast(error.localizedDescription, warning: true)
       }
@@ -1827,6 +1875,28 @@ final class AppState {
     showToast("Loaded sample notes (isolated in memory)")
   }
 
+  private func scheduleDuplicateRefresh(delayMs: Int = 500) {
+    duplicateRefreshTask?.cancel()
+    let contextGen = storeContextGeneration
+    duplicateRefreshTask = Task { [weak self] in
+      try? await Task.sleep(for: .milliseconds(delayMs))
+      guard !Task.isCancelled, let self else { return }
+      guard self.storeContextGeneration == contextGen, !self.isSampleMode else { return }
+      let snapshotNotes = self.notes
+      let updated = await Task.detached(priority: .utility) {
+        VaultLoader.detectLikelyDuplicates(in: snapshotNotes)
+      }.value
+      guard !Task.isCancelled,
+            self.storeContextGeneration == contextGen,
+            !self.isSampleMode,
+            self.notes.count == snapshotNotes.count else {
+        return
+      }
+      self.duplicates = updated
+      self.rebuildQueue(preserveOrder: true)
+    }
+  }
+
   private func replaceCachedNoteInMemory(_ updated: VaultNote) {
     notesById[updated.id] = updated
     if let idx = notes.firstIndex(where: { $0.id == updated.id }) {
@@ -1845,13 +1915,19 @@ final class AppState {
       )
     }
     rebuildQueue(preserveOrder: true)
+    scheduleDuplicateRefresh(delayMs: 750)
   }
 
   // MARK: - Helpers
 
   func openInCapacities(_ note: VaultNote) {
     if let deepURL = note.capacitiesDeepLink(spaceId: vaultSource?.spaceId) {
-      NSWorkspace.shared.open(deepURL)
+      if NSWorkspace.shared.open(deepURL) {
+        return
+      }
+      NSPasteboard.general.clearContents()
+      NSPasteboard.general.setString(note.title, forType: .string)
+      showToast("Couldn't open Capacities desktop (is it installed?) — copied title instead", warning: true)
       return
     }
     NSPasteboard.general.clearContents()

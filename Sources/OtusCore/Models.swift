@@ -25,15 +25,20 @@ public struct CalendarDay: Hashable, Comparable, Codable, CustomStringConvertibl
     self.day = day
   }
 
+  private static let isoDayRegex = try? NSRegularExpression(
+    pattern: #"^(\d{4})-(\d{2})-(\d{2})(?:[T ](?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d+)?)?(?:Z|[+-](?:[01]\d|2[0-3]):?[0-5]\d)?)?$"#
+  )
+
   public init?(isoString: String) {
     let trimmed = isoString.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard trimmed.count >= 10 else { return nil }
-    let prefix = String(trimmed.prefix(10))
-    let parts = prefix.split(separator: "-")
-    guard parts.count == 3,
-          let y = Int(parts[0]),
-          let m = Int(parts[1]),
-          let d = Int(parts[2]) else {
+    guard trimmed.count >= 10, let regex = Self.isoDayRegex else { return nil }
+    let ns = trimmed as NSString
+    let fullRange = NSRange(location: 0, length: ns.length)
+    guard let match = regex.firstMatch(in: trimmed, range: fullRange),
+          match.numberOfRanges >= 4,
+          let y = Int(ns.substring(with: match.range(at: 1))),
+          let m = Int(ns.substring(with: match.range(at: 2))),
+          let d = Int(ns.substring(with: match.range(at: 3))) else {
       return nil
     }
     self.init(year: y, month: m, day: d)
@@ -266,14 +271,37 @@ public struct VaultNote: Identifiable, Hashable, Sendable {
     hasLoadedBody && !isWeblink && !isDailyNote && wordCount < 30
   }
 
+  static func classifyWeblink(objectType: String, structureId: String?, externalURL: String?) -> Bool {
+    let lower = objectType.lowercased()
+    if lower.contains("weblink") || lower.contains("bookmark") || lower == "url" || structureId == "MediaWebResource" {
+      return true
+    }
+    let nonBookmarkTypes: Set<String> = [
+      "page", "book", "meeting", "task", "dailynote", "daily note",
+      "person", "project", "image", "pdf", "video", "audio", "tweet",
+      "aichat", "ai chat", "query", "zettel", "note",
+    ]
+    let nonBookmarkStructures: Set<String> = [
+      "RootPage", "RootTask", "RootDailyNote", "RootAIChat",
+      "RootQuery", "MediaImage", "MediaPDF", "MediaVideo", "MediaAudio",
+    ]
+    if nonBookmarkTypes.contains(lower) || (structureId.map(nonBookmarkStructures.contains) ?? false) {
+      return false
+    }
+    let trimmedURL = externalURL?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    return !trimmedURL.isEmpty
+  }
+
+  static func classifyDailyNote(objectType: String, structureId: String?) -> Bool {
+    objectType.lowercased().contains("daily") || structureId == "RootDailyNote"
+  }
+
   public var isWeblink: Bool {
-    objectType.lowercased().contains("weblink")
-      || structureId == "MediaWebResource"
-      || !(externalURL?.isEmpty ?? true)
+    Self.classifyWeblink(objectType: objectType, structureId: structureId, externalURL: externalURL)
   }
 
   public var isDailyNote: Bool {
-    objectType.lowercased().contains("daily") || structureId == "RootDailyNote"
+    Self.classifyDailyNote(objectType: objectType, structureId: structureId)
   }
 
   public var isUnreviewedDaily: Bool {
@@ -290,9 +318,13 @@ public struct VaultNote: Identifiable, Hashable, Sendable {
     updatedDay ?? createdDay
   }
 
-  public func ageDays(on today: CalendarDay) -> Int {
-    guard let day = lastTouchedDay else { return 0 }
+  public func knownAgeDays(on today: CalendarDay = .today()) -> Int? {
+    guard let day = lastTouchedDay else { return nil }
     return max(0, today.days(since: day))
+  }
+
+  public func ageDays(on today: CalendarDay) -> Int {
+    knownAgeDays(on: today) ?? 0
   }
 
   public func withLinks(outbound: [String], inbound: [String], collections: [String]) -> VaultNote {
@@ -322,6 +354,88 @@ public struct VaultNote: Identifiable, Hashable, Sendable {
       excerpt: excerpt,
       hasLoadedLinks: true
     )
+  }
+}
+
+public struct NoteSummary: Identifiable, Hashable, Sendable {
+  public let id: String
+  public let objectType: String
+  public let title: String
+  public let createdDay: CalendarDay?
+  public let updatedDay: CalendarDay?
+  public let externalURL: String?
+  public let domain: String?
+  public let reviewed: Bool?
+  public let taskStatus: String?
+  public let hasLoadedBody: Bool
+  public let hasLoadedLinks: Bool
+  public let wordCount: Int
+  public let excerpt: String
+  public let inboundLinkCount: Int
+  public let outboundLinkCount: Int
+  public let tags: [String]
+  public let collections: [String]
+  public let structureId: String?
+
+  public init(
+    id: String,
+    objectType: String,
+    title: String,
+    createdDay: CalendarDay? = nil,
+    updatedDay: CalendarDay? = nil,
+    externalURL: String? = nil,
+    domain: String? = nil,
+    reviewed: Bool? = nil,
+    taskStatus: String? = nil,
+    hasLoadedBody: Bool = false,
+    hasLoadedLinks: Bool = false,
+    wordCount: Int = 0,
+    excerpt: String = "",
+    inboundLinkCount: Int = 0,
+    outboundLinkCount: Int = 0,
+    tags: [String] = [],
+    collections: [String] = [],
+    structureId: String? = nil
+  ) {
+    self.id = id
+    self.objectType = objectType
+    self.title = title
+    self.createdDay = createdDay
+    self.updatedDay = updatedDay
+    self.externalURL = externalURL
+    self.domain = domain
+    self.reviewed = reviewed
+    self.taskStatus = taskStatus
+    self.hasLoadedBody = hasLoadedBody
+    self.hasLoadedLinks = hasLoadedLinks
+    self.wordCount = wordCount
+    self.excerpt = excerpt
+    self.inboundLinkCount = inboundLinkCount
+    self.outboundLinkCount = outboundLinkCount
+    self.tags = tags
+    self.collections = collections
+    self.structureId = structureId
+  }
+
+  public var isDailyNote: Bool {
+    VaultNote.classifyDailyNote(objectType: objectType, structureId: structureId)
+  }
+
+  public var isWeblink: Bool {
+    VaultNote.classifyWeblink(objectType: objectType, structureId: structureId, externalURL: externalURL)
+  }
+
+  public var isUnlinked: Bool {
+    hasLoadedBody && hasLoadedLinks && inboundLinkCount == 0 && outboundLinkCount == 0
+  }
+
+  public var lastTouchedDay: CalendarDay? {
+    updatedDay ?? createdDay
+  }
+
+  public func knownAgeDays(on today: CalendarDay = .today()) -> Int? {
+    guard let day = lastTouchedDay else { return nil }
+    return max(0, today.days(since: day))
   }
 }
 
@@ -355,6 +469,7 @@ public enum QueueFlag: String, Codable, Sendable {
   case oldBookmark
   case oldUnlinked
   case unreviewedDaily
+  case oldDaily
   case review
 
   public var label: String {
@@ -364,6 +479,7 @@ public enum QueueFlag: String, Codable, Sendable {
     case .oldBookmark: return "Old bookmark"
     case .oldUnlinked: return "Old & unlinked"
     case .unreviewedDaily: return "Unreviewed daily note"
+    case .oldDaily: return "Old daily note"
     case .review: return "Worth checking"
     }
   }
@@ -373,6 +489,7 @@ public struct QueueCandidate: Identifiable, Hashable, Sendable {
   public var id: String { note.id }
   public let note: VaultNote
   public let flag: QueueFlag
+  public let flags: [QueueFlag]
   public let reason: String
   public let priorityScore: Double
   public let duplicatePartnerId: String?
@@ -388,10 +505,12 @@ public struct QueueCandidate: Identifiable, Hashable, Sendable {
     duplicatePartnerId: String? = nil,
     duplicatePartnerTitle: String? = nil,
     duplicateReason: String? = nil,
-    overlapPercent: Int? = nil
+    overlapPercent: Int? = nil,
+    flags: [QueueFlag]? = nil
   ) {
     self.note = note
     self.flag = flag
+    self.flags = flags ?? [flag]
     self.reason = reason
     self.priorityScore = priorityScore
     self.duplicatePartnerId = duplicatePartnerId
@@ -429,6 +548,7 @@ public struct NoteDecision: Identifiable, Equatable, Hashable, Codable, Sendable
   public var targetNoteId: String?
   public let decidedDay: CalendarDay
   public var spaceId: String?
+  public var updatedAtISO: String?
 
   public init(
     noteId: String,
@@ -438,7 +558,8 @@ public struct NoteDecision: Identifiable, Equatable, Hashable, Codable, Sendable
     detail: String = "",
     targetNoteId: String? = nil,
     decidedDay: CalendarDay,
-    spaceId: String? = nil
+    spaceId: String? = nil,
+    updatedAtISO: String? = nil
   ) {
     self.noteId = noteId
     self.noteTitle = noteTitle
@@ -448,6 +569,7 @@ public struct NoteDecision: Identifiable, Equatable, Hashable, Codable, Sendable
     self.targetNoteId = targetNoteId
     self.decidedDay = decidedDay
     self.spaceId = spaceId
+    self.updatedAtISO = updatedAtISO
   }
 }
 
@@ -850,7 +972,13 @@ public struct PendingSyncReport: Equatable, Sendable {
   public let failedItems: [(id: String, reason: String)]
 
   public static func == (lhs: PendingSyncReport, rhs: PendingSyncReport) -> Bool {
-    lhs.syncedIds == rhs.syncedIds && lhs.failedItems.count == rhs.failedItems.count
+    guard lhs.syncedIds == rhs.syncedIds,
+          lhs.failedItems.count == rhs.failedItems.count else {
+      return false
+    }
+    return zip(lhs.failedItems, rhs.failedItems).allSatisfy { left, right in
+      left.id == right.id && left.reason == right.reason
+    }
   }
 
   public init(syncedIds: [String], failedItems: [(id: String, reason: String)]) {

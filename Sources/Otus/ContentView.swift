@@ -35,27 +35,27 @@ struct ContentView: View {
           .padding(.horizontal, -2)
       }
 
-      ZStack(alignment: .bottom) {
-        VStack(spacing: 0) {
-          topChromeBar
+      VStack(spacing: 0) {
+        topChromeBar
 
-          if let dbWarning = state.databaseFallbackWarning {
-            HStack(spacing: 8) {
-              Image(systemName: "exclamationmark.triangle.fill")
-                .font(.system(size: 12.5))
-                .foregroundStyle(OtusPalette.rustText)
-              Text(dbWarning)
-                .font(OtusType.metaStrong)
-                .foregroundStyle(OtusPalette.rustText)
-                .lineLimit(2)
-              Spacer()
-            }
-            .padding(.horizontal, 22)
-            .padding(.vertical, 9)
-            .background(OtusPalette.rustSoft)
-            .overlay(alignment: .bottom) { OtusRule(opacity: 0.6) }
+        if let dbWarning = state.databaseFallbackWarning {
+          HStack(spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+              .font(.system(size: 12.5))
+              .foregroundStyle(OtusPalette.rustText)
+            Text(dbWarning)
+              .font(OtusType.metaStrong)
+              .foregroundStyle(OtusPalette.rustText)
+              .lineLimit(2)
+            Spacer()
           }
+          .padding(.horizontal, 22)
+          .padding(.vertical, 9)
+          .background(OtusPalette.rustSoft)
+          .overlay(alignment: .bottom) { OtusRule(opacity: 0.6) }
+        }
 
+        ZStack(alignment: .topTrailing) {
           Group {
             if state.vaultSource == nil && !state.isSyncingIndex {
               CapacitiesOnboardingView(state: state)
@@ -87,23 +87,27 @@ struct ContentView: View {
             }
           }
           .frame(maxWidth: .infinity, maxHeight: .infinity)
-        }
-        .background(OtusCanvas())
 
-        if let prog = state.activeProgress, state.vaultSource != nil {
-          syncProgressPill(prog)
-            .padding(.bottom, state.statusMessage == nil ? 22 : 68)
-            .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
-        }
+          VStack(alignment: .trailing, spacing: 8) {
+            if let toast = state.statusMessage {
+              toastPill(message: toast)
+                .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
+            }
 
-        if let toast = state.statusMessage {
-          toastPill(message: toast)
-            .padding(.bottom, 22)
-            .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+            if let prog = state.activeProgress, state.vaultSource != nil {
+              syncProgressPill(prog)
+                .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
+            }
+          }
+          .padding(.top, state.selectedSection == .queue ? 58 : 12)
+          .padding(.trailing, 20)
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
       }
+      .background(OtusCanvas())
       .frame(maxWidth: .infinity, maxHeight: .infinity)
       .animation(otusMotion(.spring(duration: 0.24), reduceMotion: reduceMotion), value: state.statusMessage)
+      .animation(otusMotion(.spring(duration: 0.24), reduceMotion: reduceMotion), value: state.activeProgress != nil)
     }
     .animation(otusMotion(.spring(duration: 0.22, bounce: 0.08), reduceMotion: reduceMotion), value: state.showSidebar)
     .ignoresSafeArea(.container, edges: .top)
@@ -230,8 +234,9 @@ struct ContentView: View {
   private func sidebarBadge(for section: OtusSection) -> some View {
     switch section {
     case .queue:
-      if !state.queue.isEmpty {
-        Text("\(state.queue.count)")
+      let totalCount = state.filterCounts[.all] ?? state.queue.count
+      if totalCount > 0 {
+        Text("\(totalCount)")
           .font(OtusType.metaStrong.monospacedDigit())
           .foregroundStyle(OtusPalette.mutedText)
       }
@@ -446,6 +451,7 @@ struct ContentView: View {
 private struct CapacitiesOnboardingView: View {
   @Bindable var state: AppState
   @State private var tokenInput: String = ""
+  @State private var showTokenEditor: Bool = false
 
   var body: some View {
     VStack(spacing: 0) {
@@ -466,34 +472,63 @@ private struct CapacitiesOnboardingView: View {
 
         OtusRule()
 
-        VStack(alignment: .leading, spacing: 8) {
-          Text("Capacities Personal API Token")
-            .font(OtusType.control)
-          Text("In Capacities: Settings → Capacities API → Generate Token. Saved strictly in macOS Keychain.")
-            .font(OtusType.meta)
-            .foregroundStyle(OtusPalette.mutedText)
+        if state.hasSavedToken && !showTokenEditor {
+          VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+              Image(systemName: "checkmark.shield.fill")
+                .font(.system(size: 13))
+                .foregroundStyle(OtusPalette.mossText)
+              Text("Capacities API token is already saved in macOS Keychain.")
+                .font(OtusType.control)
+            }
+            Text("No local cache is loaded yet. Sync now to index your Capacities space, or replace your saved token.")
+              .font(OtusType.meta)
+              .foregroundStyle(OtusPalette.mutedText)
 
-          HStack(spacing: 10) {
-            SecureField("cap-api-…", text: $tokenInput)
-              .textFieldStyle(.plain)
-              .font(OtusType.mono)
-              .padding(.horizontal, 12)
-              .padding(.vertical, 9)
-              .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(OtusPalette.canvasBase))
-              .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(OtusPalette.hairline, lineWidth: 0.75))
-              .onSubmit {
-                if !tokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                  state.connectWithToken(tokenInput)
-                }
+            HStack(spacing: 10) {
+              OtusActionPill(
+                title: "Sync Space Now",
+                icon: "arrow.triangle.2.circlepath",
+                tint: OtusPalette.mossFill
+              ) {
+                state.syncCapacitiesIndex(forceFull: true)
               }
 
-            OtusActionPill(
-              title: "Connect & Sync",
-              icon: "arrow.triangle.2.circlepath",
-              tint: OtusPalette.mossFill,
-              disabled: tokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ) {
-              state.connectWithToken(tokenInput)
+              OtusActionPill(title: "Use a Different Token…") {
+                showTokenEditor = true
+              }
+            }
+          }
+        } else {
+          VStack(alignment: .leading, spacing: 8) {
+            Text("Capacities Personal API Token")
+              .font(OtusType.control)
+            Text("In Capacities: Settings → Capacities API → Generate Token. Saved strictly in macOS Keychain.")
+              .font(OtusType.meta)
+              .foregroundStyle(OtusPalette.mutedText)
+
+            HStack(spacing: 10) {
+              SecureField("cap-api-…", text: $tokenInput)
+                .textFieldStyle(.plain)
+                .font(OtusType.mono)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(OtusPalette.canvasBase))
+                .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(OtusPalette.hairline, lineWidth: 0.75))
+                .onSubmit {
+                  if !tokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    state.connectWithToken(tokenInput)
+                  }
+                }
+
+              OtusActionPill(
+                title: "Connect & Sync",
+                icon: "arrow.triangle.2.circlepath",
+                tint: OtusPalette.mossFill,
+                disabled: tokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+              ) {
+                state.connectWithToken(tokenInput)
+              }
             }
           }
         }
@@ -530,6 +565,7 @@ private struct CapacitiesOnboardingView: View {
 struct ConnectCapacitiesSheet: View {
   @Bindable var state: AppState
   @State private var tokenInput: String = ""
+  @State private var showDisconnectConfirm: Bool = false
   @Environment(\.dismiss) private var dismiss
 
   var body: some View {
@@ -594,12 +630,11 @@ struct ConnectCapacitiesSheet: View {
 
         if state.hasSavedToken {
           OtusActionPill(
-            title: "Disconnect",
+            title: "Disconnect…",
             softTint: OtusPalette.rustSoft,
             foreground: OtusPalette.rustText
           ) {
-            state.disconnectCapacities(clearCache: false)
-            dismiss()
+            showDisconnectConfirm = true
           }
         }
       }
@@ -607,5 +642,22 @@ struct ConnectCapacitiesSheet: View {
     .padding(24)
     .frame(width: 500)
     .background(OtusPalette.canvasBase)
+    .confirmationDialog(
+      "Disconnect from Capacities?",
+      isPresented: $showDisconnectConfirm,
+      titleVisibility: .visible
+    ) {
+      Button("Disconnect (Keep Local Cache)") {
+        state.disconnectCapacities(clearCache: false)
+        dismiss()
+      }
+      Button("Disconnect & Clear Cache", role: .destructive) {
+        state.disconnectCapacities(clearCache: true)
+        dismiss()
+      }
+      Button("Cancel", role: .cancel) {}
+    } message: {
+      Text("Removes your API token from macOS Keychain. You can keep the local SQLite cache for offline browsing or clear cached notes from this Mac.")
+    }
   }
 }
