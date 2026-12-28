@@ -99,7 +99,7 @@ struct ContentView: View {
                 .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
             }
           }
-          .padding(.top, state.selectedSection == .queue ? 58 : 12)
+          .padding(.top, state.selectedSection == .queue ? 100 : 12)
           .padding(.trailing, 20)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -406,6 +406,13 @@ struct ContentView: View {
         .buttonStyle(.plain)
         .font(OtusType.metaStrong)
         .foregroundStyle(OtusPalette.ochreText)
+      } else if state.isSyncingPending {
+        Button("Cancel") {
+          state.cancelPendingSync()
+        }
+        .buttonStyle(.plain)
+        .font(OtusType.metaStrong)
+        .foregroundStyle(OtusPalette.rustText)
       }
     }
     .padding(.horizontal, 16)

@@ -21,6 +21,9 @@ struct QueueView: View {
   @State private var expandedCardIds: Set<String> = []
   @State private var showMergeTextEditor: Bool = false
   @State private var showTrashPicker: Bool = false
+  @State private var showBulkTrashConfirm: Bool = false
+  @FocusState private var searchFocused: Bool
+  @Namespace private var modeNS
   @AppStorage("otus.hideBackupBodyHint") private var hideBackupBodyHint: Bool = false
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -40,29 +43,93 @@ struct QueueView: View {
   }
 
   var body: some View {
-    VStack(spacing: 0) {
+    let displayed = state.displayedQueue
+    return VStack(spacing: 0) {
       filterStrip
+      OtusRule(opacity: 0.6)
+      queueToolbar(displayedCount: displayed.count)
       OtusRule(opacity: 0.75)
 
-      if state.showSessionCompleteCard {
-        sessionCompleteView
-      } else if let candidate = state.currentCandidate {
-        let note = state.notesById[candidate.note.id] ?? candidate.note
-        if let partnerId = candidate.duplicatePartnerId,
-           let partner = state.notesById[partnerId],
-           !state.isNoteTrashedOrMerged(partnerId),
-           !state.isPendingTrashSource(partnerId) {
-          duplicateCompareStage(candidate: candidate, source: note, partner: partner)
-        } else {
-          noteStage(candidate)
-        }
-      } else {
-        emptyQueueView
+      if state.showGoalMilestoneBanner {
+        goalMilestoneBanner
+        OtusRule(opacity: 0.6)
       }
+
+      if state.queueViewMode == .overview {
+        overviewSplitView(displayed: displayed)
+      } else {
+        focusModeContainer(displayed: displayed)
+      }
+    }
+    .background {
+      if !isEditingAnyPanel {
+        Button("") { searchFocused = true }
+          .keyboardShortcut("f", modifiers: [.command])
+          .opacity(0)
+          .frame(width: 0, height: 0)
+          .accessibilityHidden(true)
+      }
+      if state.queueViewMode == .overview && !searchFocused && !isEditingAnyPanel && !displayed.isEmpty {
+        Button("") {
+          state.selectedCandidateIds = Set(displayed.map(\.id))
+        }
+        .keyboardShortcut("a", modifiers: [.command])
+        .opacity(0)
+        .frame(width: 0, height: 0)
+        .accessibilityHidden(true)
+      }
+    }
+    .alert(
+      "Move \(state.selectedCandidateIds.count) notes to Trash?",
+      isPresented: $showBulkTrashConfirm
+    ) {
+      Button("Cancel", role: .cancel) {}
+      Button("Move Eligible to Trash", role: .destructive) {
+        state.bulkTrash(state.selectedCandidateIds)
+        resetPanels()
+      }
+    } message: {
+      let summary = bulkSelectionStats(for: state.selectedCandidateIds)
+      var parts: [String] = []
+      if summary.inboundCount > 0 {
+        parts.append("\(summary.inboundCount) note\(summary.inboundCount == 1 ? " has" : "s have") inbound links")
+      }
+      if summary.unhydratedCount > 0 {
+        parts.append("\(summary.unhydratedCount) note\(summary.unhydratedCount == 1 ? " is" : "s are") not cached yet (links unchecked)")
+      }
+      if summary.blockedTrashCount > 0 {
+        parts.append("\(summary.blockedTrashCount) active merge target\(summary.blockedTrashCount == 1 ? "" : "s") will be skipped")
+      }
+      Text(parts.isEmpty ? "Notes will move to recoverable Capacities Trash when you sync." : parts.joined(separator: ". ") + ". Notes move to recoverable Capacities Trash only when you sync.")
     }
     .onChange(of: state.currentCandidate?.id) { oldId, newId in
       if oldId != newId {
         resetPanels()
+      }
+    }
+    .onChange(of: state.selectedCandidateIds) { _, newSelection in
+      if newSelection.count == 1, let singleId = newSelection.first {
+        if state.pinnedCandidateId != singleId {
+          state.pinnedCandidateId = singleId
+          state.hydrateUpcomingCandidates()
+        }
+      } else if newSelection.count > 1 {
+        resetPanels()
+        state.hydrateUpcomingCandidates()
+      }
+    }
+    .onChange(of: state.queueSearchQuery) { _, _ in
+      let visibleIds = Set(state.displayedQueue.map(\.id))
+      let pruned = state.selectedCandidateIds.intersection(visibleIds)
+      if pruned != state.selectedCandidateIds {
+        state.selectedCandidateIds = pruned
+      }
+    }
+    .onChange(of: state.selectedFilter) { _, _ in
+      let visibleIds = Set(state.displayedQueue.map(\.id))
+      let pruned = state.selectedCandidateIds.intersection(visibleIds)
+      if pruned != state.selectedCandidateIds {
+        state.selectedCandidateIds = pruned
       }
     }
     .onChange(of: isEditingAnyPanel) { _, editing in
@@ -149,25 +216,601 @@ struct QueueView: View {
     let reached = done >= goal
     let progress = min(1.0, Double(done) / Double(max(1, goal)))
 
-    return HStack(spacing: 8) {
-      ZStack(alignment: .leading) {
-        Capsule()
-          .fill(reached ? OtusPalette.mossSoft : OtusPalette.subtleFill)
-          .frame(width: 44, height: 6)
-        Capsule()
-          .fill(OtusPalette.mossFill)
-          .frame(width: max(done > 0 ? 6 : 0, 44 * progress), height: 6)
-      }
-      .accessibilityHidden(true)
+    return Button {
+      state.showGoalMilestoneBanner.toggle()
+    } label: {
+      HStack(spacing: 8) {
+        ZStack(alignment: .leading) {
+          Capsule()
+            .fill(reached ? OtusPalette.mossSoft : OtusPalette.subtleFill)
+            .frame(width: 44, height: 6)
+          Capsule()
+            .fill(OtusPalette.mossFill)
+            .frame(width: max(done > 0 ? 6 : 0, 44 * progress), height: 6)
+        }
+        .accessibilityHidden(true)
 
-      Text(reached ? "\(done) done today" : "\(done)/\(goal) today")
-        .font(OtusType.metaStrong.monospacedDigit())
-        .foregroundStyle(reached ? OtusPalette.mossText : OtusPalette.mutedText)
+        Text(reached ? "\(done) done today" : "\(done)/\(goal) today")
+          .font(OtusType.metaStrong.monospacedDigit())
+          .foregroundStyle(reached ? OtusPalette.mossText : OtusPalette.mutedText)
+      }
+      .padding(.horizontal, 10)
+      .padding(.vertical, 4.5)
+      .background(Capsule().fill(reached ? OtusPalette.mossSoft : OtusPalette.subtleFill))
     }
-    .padding(.horizontal, 10)
-    .padding(.vertical, 4.5)
-    .background(Capsule().fill(reached ? OtusPalette.mossSoft : OtusPalette.subtleFill))
-    .help("Calm daily target: \(goal) notes at a time")
+    .buttonStyle(.plain)
+    .help("Calm daily target: \(goal) notes at a time (click for today's summary)")
+  }
+
+  // MARK: - Search, Sort & Overview/Focus Toolbar
+
+  private func queueToolbar(displayedCount: Int) -> some View {
+    let totalInFilter = state.queue.count
+    let countText = state.queueSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+      ? "\(displayedCount) item\(displayedCount == 1 ? "" : "s")"
+      : "\(displayedCount) of \(totalInFilter)"
+
+    return HStack(spacing: 12) {
+      OtusSearchField(
+        placeholder: "Search queue…",
+        text: $state.queueSearchQuery,
+        focus: $searchFocused
+      )
+      .frame(minWidth: 180, maxWidth: 280)
+
+      Menu {
+        ForEach(QueueSortOrder.allCases) { order in
+          Button {
+            state.queueSort = order
+          } label: {
+            if state.queueSort == order {
+              Label(order.label, systemImage: "checkmark")
+            } else {
+              Text(order.label)
+            }
+          }
+        }
+      } label: {
+        HStack(spacing: 5) {
+          Image(systemName: "arrow.up.arrow.down")
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(OtusPalette.mutedText)
+          Text(state.queueSort.label)
+            .font(OtusType.controlRegular)
+          Image(systemName: "chevron.down")
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(OtusPalette.mutedText)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5.5)
+        .background(Capsule().fill(OtusPalette.subtleFill))
+        .overlay(Capsule().strokeBorder(OtusPalette.hairline, lineWidth: 0.75))
+      }
+      .menuStyle(.button)
+      .buttonStyle(.plain)
+      .menuIndicator(.hidden)
+      .help("Sort queue")
+
+      Text(countText)
+        .font(OtusType.meta.monospacedDigit())
+        .foregroundStyle(OtusPalette.mutedText)
+        .lineLimit(1)
+
+      Spacer()
+
+      OtusSlidingTabs(
+        options: QueueViewMode.allCases,
+        selection: $state.queueViewMode,
+        label: { $0.label },
+        namespace: modeNS,
+        idPrefix: "queue-mode"
+      )
+      .help("Switch between Overview and Focus (⌘L)")
+    }
+    .padding(.horizontal, 24)
+    .padding(.vertical, 8)
+  }
+
+  // MARK: - Overview Split Pane (Left List + Right Detail / Bulk Card)
+
+  private func overviewSplitView(displayed: [QueueCandidate]) -> some View {
+    HSplitView {
+      overviewListPane(displayed: displayed)
+        .frame(minWidth: 240, idealWidth: 320, maxWidth: 440)
+
+      overviewDetailPane(displayed: displayed)
+        .frame(minWidth: 420, maxWidth: .infinity, maxHeight: .infinity)
+    }
+    .frame(maxWidth: .infinity, maxHeight: .infinity)
+  }
+
+  private func overviewListPane(displayed: [QueueCandidate]) -> some View {
+    VStack(spacing: 0) {
+      HStack(spacing: 8) {
+        Text("\(displayed.count) item\(displayed.count == 1 ? "" : "s") · \(state.queueSort.label)")
+          .font(OtusType.metaStrong.monospacedDigit())
+          .foregroundStyle(OtusPalette.mutedText)
+          .lineLimit(1)
+        Spacer()
+        if state.selectedCandidateIds.count > 1 {
+          Button("Clear (\(state.selectedCandidateIds.count))") {
+            state.selectedCandidateIds.removeAll()
+          }
+          .buttonStyle(.plain)
+          .font(OtusType.metaStrong)
+          .foregroundStyle(OtusPalette.mossText)
+        } else if !displayed.isEmpty {
+          Button("Select All") {
+            state.selectedCandidateIds = Set(displayed.map(\.id))
+          }
+          .buttonStyle(.plain)
+          .font(OtusType.metaStrong)
+          .foregroundStyle(OtusPalette.mutedText)
+          .help("Select all visible notes (⌘A)")
+        }
+      }
+      .padding(.horizontal, 14)
+      .padding(.vertical, 8)
+      .overlay(alignment: .bottom) { OtusRule(opacity: 0.6) }
+
+      if displayed.isEmpty {
+        VStack(alignment: .leading, spacing: 8) {
+          Text(
+            state.queueSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+              ? "Nothing in \(state.selectedFilter.label)."
+              : "No matching notes."
+          )
+          .font(OtusType.rowTitle)
+          if !state.queueSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            Button("Clear Search") {
+              state.queueSearchQuery = ""
+            }
+            .buttonStyle(.plain)
+            .font(OtusType.metaStrong)
+            .foregroundStyle(OtusPalette.mossText)
+          }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .padding(18)
+      } else {
+        List(displayed, id: \.id, selection: $state.selectedCandidateIds) { candidate in
+          overviewListRow(candidate)
+            .tag(candidate.id)
+            .listRowSeparator(.visible)
+            .listRowInsets(EdgeInsets(top: 6, leading: 10, bottom: 6, trailing: 10))
+        }
+        .listStyle(.plain)
+        .scrollContentBackground(.hidden)
+      }
+    }
+    .background(OtusPalette.sidebarBase.opacity(0.45))
+  }
+
+  private func overviewListRow(_ candidate: QueueCandidate) -> some View {
+    let note = state.notesById[candidate.note.id] ?? candidate.note
+    let isChecked = state.selectedCandidateIds.contains(candidate.id)
+    let ageLabel = note.knownAgeDays(on: .today()).map(PruningEngine.formatAge)
+    let trashBlocked = state.trashBlockReason(for: note.id)
+
+    return HStack(alignment: .top, spacing: 9) {
+      Button {
+        if isChecked {
+          state.selectedCandidateIds.remove(candidate.id)
+        } else {
+          state.selectedCandidateIds.insert(candidate.id)
+        }
+      } label: {
+        Image(systemName: isChecked ? "checkmark.circle.fill" : "circle")
+          .font(.system(size: 14))
+          .foregroundStyle(isChecked ? OtusPalette.mossText : OtusPalette.mutedText.opacity(0.65))
+      }
+      .buttonStyle(.plain)
+      .padding(.top, 2)
+      .accessibilityLabel(isChecked ? "Deselect \(note.title)" : "Select \(note.title)")
+
+      VStack(alignment: .leading, spacing: 4) {
+        HStack(spacing: 6) {
+          flagDot(candidate.flag)
+          Text(note.title)
+            .font(OtusType.rowTitle)
+            .lineLimit(1)
+            .foregroundStyle(.primary)
+          Spacer(minLength: 4)
+          if note.hasLoadedBody && note.hasLoadedLinks && !note.inboundLinks.isEmpty {
+            HStack(spacing: 2) {
+              Image(systemName: "link")
+                .font(.system(size: 10, weight: .semibold))
+              Text("\(note.inboundLinks.count)")
+                .font(OtusType.metaStrong.monospacedDigit())
+            }
+            .foregroundStyle(OtusPalette.ochreText)
+            .help("Linked by \(note.inboundLinks.count) note\(note.inboundLinks.count == 1 ? "" : "s")")
+          }
+        }
+
+        HStack(spacing: 6) {
+          Text(note.objectType)
+            .font(OtusType.metaStrong)
+            .foregroundStyle(OtusTypeChip.textColor(for: note.objectType))
+            .lineLimit(1)
+
+          Text("·").foregroundStyle(OtusPalette.mutedText.opacity(0.55))
+
+          if let ageLabel {
+            Text(ageLabel)
+              .font(OtusType.meta.monospacedDigit())
+              .foregroundStyle(OtusPalette.mutedText)
+          }
+
+          if note.hasLoadedBody {
+            if !note.isWeblink {
+              if ageLabel != nil {
+                Text("·").foregroundStyle(OtusPalette.mutedText.opacity(0.55))
+              }
+              Text("\(note.wordCount)w")
+                .font(OtusType.meta.monospacedDigit())
+                .foregroundStyle(OtusPalette.mutedText)
+            }
+          } else {
+            Text("Uncached")
+              .font(OtusType.meta)
+              .foregroundStyle(OtusPalette.indigoText)
+              .padding(.horizontal, 5)
+              .padding(.vertical, 1)
+              .background(Capsule().fill(OtusPalette.indigoSoft))
+          }
+        }
+        .lineLimit(1)
+
+        if let partnerTitle = candidate.duplicatePartnerTitle {
+          Text("Dup: \(partnerTitle)")
+            .font(OtusType.meta)
+            .foregroundStyle(OtusPalette.ochreText)
+            .lineLimit(1)
+        }
+      }
+    }
+    .contentShape(Rectangle())
+    .onTapGesture(count: 2) {
+      state.selectCandidate(candidate.id)
+      state.queueViewMode = .focus
+    }
+    .contextMenu {
+      Button("Keep") { state.keepNote(note) }
+      Button("Skip") { state.skipCandidate(note) }
+      Button("Move to Trash") { state.queueTrash(note) }
+        .disabled(trashBlocked != nil)
+      Divider()
+      Button("Open in Focus") {
+        state.selectCandidate(candidate.id)
+        state.queueViewMode = .focus
+      }
+      Button("Open in Capacities") {
+        state.openInCapacities(note)
+      }
+    }
+  }
+
+  private func flagDot(_ flag: QueueFlag) -> some View {
+    let color: Color = {
+      switch flag {
+      case .duplicate, .shortNote, .oldDaily: return OtusPalette.ochreFill
+      case .oldBookmark: return OtusPalette.indigoText
+      case .oldUnlinked: return OtusPalette.rustFill
+      case .unreviewedDaily, .review: return OtusPalette.mutedText.opacity(0.6)
+      }
+    }()
+    return Circle()
+      .fill(color)
+      .frame(width: 7, height: 7)
+      .help(flag.label)
+      .accessibilityHidden(true)
+  }
+
+  @ViewBuilder
+  private func overviewDetailPane(displayed: [QueueCandidate]) -> some View {
+    if state.selectedCandidateIds.count > 1 {
+      bulkSelectionSummaryView(ids: state.selectedCandidateIds)
+    } else if let candidate = state.currentCandidate {
+      VStack(spacing: 0) {
+        candidatePositionBar(candidate: candidate, displayed: displayed, isFocusMode: false)
+        OtusRule(opacity: 0.55)
+        candidateStage(candidate)
+      }
+    } else if !state.queueSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      searchEmptyView
+    } else {
+      emptyQueueView
+    }
+  }
+
+  private func focusModeContainer(displayed: [QueueCandidate]) -> some View {
+    VStack(spacing: 0) {
+      if let candidate = state.currentCandidate {
+        candidatePositionBar(candidate: candidate, displayed: displayed, isFocusMode: true)
+        OtusRule(opacity: 0.6)
+        candidateStage(candidate)
+      } else if !state.queueSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+        searchEmptyView
+      } else {
+        emptyQueueView
+      }
+    }
+    .background {
+      if !isEditingAnyPanel && !searchFocused {
+        Group {
+          Button("") { state.queueViewMode = .overview }
+            .keyboardShortcut(.escape, modifiers: [])
+          Button("") { state.stepCandidate(delta: -1) }
+            .keyboardShortcut("[", modifiers: [])
+          Button("") { state.stepCandidate(delta: 1) }
+            .keyboardShortcut("]", modifiers: [])
+        }
+        .opacity(0)
+        .frame(width: 0, height: 0)
+        .accessibilityHidden(true)
+      }
+    }
+  }
+
+  private func candidatePositionBar(
+    candidate: QueueCandidate,
+    displayed: [QueueCandidate],
+    isFocusMode: Bool
+  ) -> some View {
+    let idx = displayed.firstIndex(where: { $0.id == candidate.id })
+    let positionText: String = {
+      guard let idx, !displayed.isEmpty else { return "" }
+      return "Item \(idx + 1) of \(displayed.count)"
+    }()
+
+    return HStack(spacing: 10) {
+      if isFocusMode {
+        OtusActionPill(title: "Back to List", icon: "list.bullet", keyHint: "Esc") {
+          state.queueViewMode = .overview
+        }
+      }
+
+      if !positionText.isEmpty {
+        Text(positionText)
+          .font(OtusType.metaStrong.monospacedDigit())
+          .foregroundStyle(OtusPalette.mutedText)
+      }
+
+      Spacer()
+
+      if isFocusMode && displayed.count > 1 {
+        HStack(spacing: 4) {
+          Button {
+            state.stepCandidate(delta: -1)
+          } label: {
+            Image(systemName: "chevron.left")
+              .font(.system(size: 12, weight: .semibold))
+              .frame(width: 26, height: 24)
+              .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(OtusPalette.subtleFill))
+          }
+          .buttonStyle(.plain)
+          .disabled((idx ?? 0) == 0)
+          .help("Previous note ([)")
+
+          Button {
+            state.stepCandidate(delta: 1)
+          } label: {
+            Image(systemName: "chevron.right")
+              .font(.system(size: 12, weight: .semibold))
+              .frame(width: 26, height: 24)
+              .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(OtusPalette.subtleFill))
+          }
+          .buttonStyle(.plain)
+          .disabled((idx ?? displayed.count - 1) >= displayed.count - 1)
+          .help("Next note (])")
+        }
+      } else if !isFocusMode {
+        OtusActionPill(title: "Open in Focus", icon: "arrow.up.left.and.arrow.down.right", keyHint: "⌘L") {
+          state.queueViewMode = .focus
+        }
+      }
+    }
+    .padding(.horizontal, 24)
+    .padding(.vertical, 8)
+    .background(OtusPalette.canvasBase.opacity(0.6))
+  }
+
+  @ViewBuilder
+  private func candidateStage(_ candidate: QueueCandidate) -> some View {
+    let note = state.notesById[candidate.note.id] ?? candidate.note
+    if let partnerId = candidate.duplicatePartnerId,
+       let partner = state.notesById[partnerId],
+       !state.isNoteTrashedOrMerged(partnerId),
+       !state.isPendingTrashSource(partnerId) {
+      duplicateCompareStage(candidate: candidate, source: note, partner: partner)
+    } else {
+      noteStage(candidate)
+    }
+  }
+
+  private struct BulkSelectionStats {
+    let count: Int
+    let flagCounts: [(label: String, count: Int)]
+    let typeCounts: [(label: String, count: Int)]
+    let inboundCount: Int
+    let unhydratedCount: Int
+    let blockedTrashCount: Int
+  }
+
+  private func bulkSelectionStats(for ids: Set<String>) -> BulkSelectionStats {
+    var byFlag: [String: Int] = [:]
+    var byType: [String: Int] = [:]
+    var inbound = 0
+    var unhydrated = 0
+    var blocked = 0
+    var count = 0
+
+    for candidate in state.displayedQueue where ids.contains(candidate.id) {
+      count += 1
+      let note = state.notesById[candidate.note.id] ?? candidate.note
+      byFlag[candidate.flag.label, default: 0] += 1
+      byType[note.objectType, default: 0] += 1
+      if !note.hasLoadedBody || !note.hasLoadedLinks {
+        unhydrated += 1
+      } else if !note.inboundLinks.isEmpty {
+        inbound += 1
+      }
+      if state.trashBlockReason(for: note.id) != nil {
+        blocked += 1
+      }
+    }
+
+    return BulkSelectionStats(
+      count: count,
+      flagCounts: byFlag.sorted { $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value }.map { ($0.key, $0.value) },
+      typeCounts: byType.sorted { $0.value == $1.value ? $0.key < $1.key : $0.value > $1.value }.map { ($0.key, $0.value) },
+      inboundCount: inbound,
+      unhydratedCount: unhydrated,
+      blockedTrashCount: blocked
+    )
+  }
+
+  private func bulkSelectionSummaryView(ids: Set<String>) -> some View {
+    let stats = bulkSelectionStats(for: ids)
+    let needsTrashConfirm = stats.inboundCount > 0 || stats.unhydratedCount > 0 || stats.blockedTrashCount > 0
+
+    return ScrollView {
+      VStack(alignment: .leading, spacing: 20) {
+        HStack(alignment: .firstTextBaseline) {
+          Text("\(stats.count) notes selected")
+            .font(OtusType.noteTitle)
+            .tracking(-0.3)
+          Spacer()
+          Button("Clear Selection") {
+            state.selectedCandidateIds.removeAll()
+          }
+          .buttonStyle(.plain)
+          .font(OtusType.control)
+          .foregroundStyle(OtusPalette.mutedText)
+        }
+
+        if !stats.flagCounts.isEmpty {
+          VStack(alignment: .leading, spacing: 8) {
+            Text("By flag")
+              .font(OtusType.metaStrong)
+              .foregroundStyle(OtusPalette.mutedText)
+            ScrollView(.horizontal, showsIndicators: false) {
+              HStack(spacing: 8) {
+                ForEach(stats.flagCounts, id: \.label) { item in
+                  Text("\(item.label) (\(item.count))")
+                    .font(OtusType.metaStrong.monospacedDigit())
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(Capsule().fill(OtusPalette.subtleFill))
+                }
+              }
+            }
+          }
+        }
+
+        if !stats.typeCounts.isEmpty {
+          VStack(alignment: .leading, spacing: 8) {
+            Text("By type")
+              .font(OtusType.metaStrong)
+              .foregroundStyle(OtusPalette.mutedText)
+            ScrollView(.horizontal, showsIndicators: false) {
+              HStack(spacing: 8) {
+                ForEach(stats.typeCounts, id: \.label) { item in
+                  Text("\(item.label) (\(item.count))")
+                    .font(OtusType.metaStrong.monospacedDigit())
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(Capsule().fill(OtusPalette.elevatedSurface))
+                    .overlay(Capsule().strokeBorder(OtusPalette.hairline, lineWidth: 0.75))
+                }
+              }
+            }
+          }
+        }
+
+        if stats.inboundCount > 0 || stats.unhydratedCount > 0 || stats.blockedTrashCount > 0 {
+          VStack(alignment: .leading, spacing: 6) {
+            if stats.inboundCount > 0 {
+              Label("\(stats.inboundCount) selected note\(stats.inboundCount == 1 ? " has" : "s have") inbound links — check before trashing.", systemImage: "exclamationmark.triangle")
+                .font(OtusType.metaStrong)
+                .foregroundStyle(OtusPalette.ochreText)
+            }
+            if stats.unhydratedCount > 0 {
+              Label("\(stats.unhydratedCount) selected note\(stats.unhydratedCount == 1 ? " is" : "s are") not cached yet — inbound links haven't been checked.", systemImage: "icloud.slash")
+                .font(OtusType.meta)
+                .foregroundStyle(OtusPalette.ochreText)
+            }
+            if stats.blockedTrashCount > 0 {
+              Label("\(stats.blockedTrashCount) active merge target\(stats.blockedTrashCount == 1 ? "" : "s") will be skipped if you Trash.", systemImage: "lock.fill")
+                .font(OtusType.meta)
+                .foregroundStyle(OtusPalette.mutedText)
+            }
+          }
+          .padding(14)
+          .frame(maxWidth: .infinity, alignment: .leading)
+          .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(OtusPalette.ochreSoft))
+        }
+
+        OtusRule()
+
+        HStack(spacing: 10) {
+          OtusActionPill(
+            title: "Keep All (\(stats.count))",
+            icon: "checkmark",
+            softTint: OtusPalette.mossSoft,
+            foreground: OtusPalette.mossText
+          ) {
+            state.bulkKeep(ids)
+          }
+
+          OtusActionPill(
+            title: "Skip All (\(stats.count))",
+            icon: "forward"
+          ) {
+            state.bulkSkip(ids)
+          }
+
+          Spacer()
+
+          OtusActionPill(
+            title: "Move All to Trash",
+            icon: "trash",
+            softTint: OtusPalette.rustSoft,
+            foreground: OtusPalette.rustText
+          ) {
+            if needsTrashConfirm {
+              showBulkTrashConfirm = true
+            } else {
+              state.bulkTrash(ids)
+            }
+          }
+        }
+
+        Text("Merging stays 1-by-1 — select a single note to inspect and merge it into another. All bulk actions can be undone with one ⌘Z.")
+          .font(OtusType.meta)
+          .foregroundStyle(OtusPalette.mutedText)
+      }
+      .padding(32)
+      .frame(maxWidth: 680, alignment: .leading)
+      .frame(maxWidth: .infinity)
+    }
+  }
+
+  private var searchEmptyView: some View {
+    VStack(spacing: 12) {
+      Spacer()
+      Text("No notes match “\(state.queueSearchQuery)”")
+        .font(OtusType.sectionTitle)
+      Text("Try a shorter keyword or switch filters above.")
+        .font(OtusType.body)
+        .foregroundStyle(OtusPalette.mutedText)
+      OtusActionPill(title: "Clear Search", icon: "xmark.circle") {
+        state.queueSearchQuery = ""
+      }
+      Spacer()
+    }
+    .frame(maxWidth: .infinity, maxHeight: .infinity)
   }
 
   // MARK: - Side-by-Side Duplicate Comparison Stage
@@ -310,7 +953,7 @@ struct QueueView: View {
       .animation(otusMotion(.easeOut(duration: 0.18), reduceMotion: reduceMotion), value: showMergeTextEditor)
     }
     .background {
-      if !hasModalPanel {
+      if !hasModalPanel && !searchFocused {
         Group {
           Button("") { state.keepBoth(source, partner) }.keyboardShortcut("k", modifiers: [])
           Button("") { openRework() }.keyboardShortcut("r", modifiers: [])
@@ -324,18 +967,14 @@ struct QueueView: View {
         .opacity(0)
         .frame(width: 0, height: 0)
         .accessibilityHidden(true)
-      } else {
-        Group {
-          Button("") {
-            activePanel = .none
-            showTrashPicker = false
-            showMergeTextEditor = false
-            mergeWinnerId = nil
-          }
-          .keyboardShortcut(.escape, modifiers: [])
-          Button("") { state.openInCapacities(source) }.keyboardShortcut("1", modifiers: [])
-          Button("") { state.openInCapacities(partner) }.keyboardShortcut("2", modifiers: [])
+      } else if hasModalPanel {
+        Button("") {
+          activePanel = .none
+          showTrashPicker = false
+          showMergeTextEditor = false
+          mergeWinnerId = nil
         }
+        .keyboardShortcut(.escape, modifiers: [])
         .opacity(0)
         .frame(width: 0, height: 0)
         .accessibilityHidden(true)
@@ -1164,7 +1803,7 @@ struct QueueView: View {
       .animation(otusMotion(.easeOut(duration: 0.18), reduceMotion: reduceMotion), value: activePanel)
     }
     .background {
-      if activePanel == .none {
+      if activePanel == .none && !searchFocused {
         Group {
           Button("") { state.keepNote(note) }.keyboardShortcut("k", modifiers: [])
           Button("") { openRework() }.keyboardShortcut("r", modifiers: [])
@@ -1176,7 +1815,7 @@ struct QueueView: View {
         .opacity(0)
         .frame(width: 0, height: 0)
         .accessibilityHidden(true)
-      } else {
+      } else if activePanel != .none {
         Button("") { activePanel = .none }
           .keyboardShortcut(.escape, modifiers: [])
           .opacity(0)
@@ -1503,11 +2142,11 @@ struct QueueView: View {
     .background(OtusPalette.canvasBase.opacity(0.95))
   }
 
-  // MARK: - Daily Session Complete
+  // MARK: - Non-Blocking Daily Goal Milestone Banner
 
-  private var sessionCompleteView: some View {
+  private var goalMilestoneBanner: some View {
     let today = CalendarDay.today()
-    let todays = state.decisions.values.filter { $0.decidedDay == today }
+    let todays = state.decisions.values.filter { $0.decidedDay == today && $0.status != .skipped }
     let kept = todays.filter { $0.status == .kept }.count
     let rework = todays.filter { $0.status == .rework }.count
     let merged = todays.filter { $0.status == .merged }.count
@@ -1519,63 +2158,53 @@ struct QueueView: View {
     if merged > 0 { parts.append("\(merged) merged") }
     if trashed > 0 { parts.append("\(trashed) queued for Trash") }
 
-    return VStack(spacing: 0) {
-      Spacer()
-      VStack(alignment: .leading, spacing: 16) {
-        HStack(spacing: 10) {
-          Image(systemName: "checkmark.circle.fill")
-            .font(.system(size: 26))
-            .foregroundStyle(OtusPalette.mossText)
-          Text("That's \(state.todayReviewedCount) notes today.")
-            .font(.system(size: 24, weight: .medium, design: .serif))
-        }
-
-        Text(parts.isEmpty ? "Nice stopping point for today." : parts.joined(separator: " · "))
-          .font(OtusType.readingBody)
+    return HStack(spacing: 12) {
+      Image(systemName: "checkmark.circle.fill")
+        .font(.system(size: 16))
+        .foregroundStyle(OtusPalette.mossText)
+      VStack(alignment: .leading, spacing: 1) {
+        Text("That's \(state.todayReviewedCount) notes today.")
+          .font(OtusType.control)
+        Text(parts.isEmpty ? "Nice stopping point — or keep browsing below." : parts.joined(separator: " · "))
+          .font(OtusType.meta)
           .foregroundStyle(OtusPalette.mutedText)
-
-        Text(
-          state.pendingGroups.isEmpty
-            ? "Easy place to stop for the day—your queue will pick up right where you left off."
-            : "Good moment to review your \(state.pendingGroups.count) pending change\(state.pendingGroups.count == 1 ? "" : "s") and sync them to Capacities, or keep going for 10 more."
-        )
-        .font(OtusType.body)
-        .foregroundStyle(Color.primary.opacity(0.84))
-        .fixedSize(horizontal: false, vertical: true)
-
-        HStack(spacing: 10) {
-          if !state.pendingGroups.isEmpty {
-            OtusActionPill(
-              title: "Review Pending (\(state.pendingGroups.count))",
-              icon: "arrow.triangle.2.circlepath",
-              tint: OtusPalette.mossFill
-            ) {
-              state.continuePastDailyGoal()
-              state.selectedSection = .pending
-            }
-          }
-          OtusActionPill(
-            title: "Do 10 More",
-            icon: "arrow.right",
-            tint: state.pendingGroups.isEmpty ? OtusPalette.mossFill : nil
-          ) {
-            state.continuePastDailyGoal()
-          }
+      }
+      Spacer()
+      if !state.pendingGroups.isEmpty {
+        OtusActionPill(
+          title: "Review Pending (\(state.pendingGroups.count))",
+          icon: "arrow.triangle.2.circlepath",
+          tint: OtusPalette.mossFill
+        ) {
+          state.continuePastDailyGoal()
+          state.selectedSection = .pending
         }
       }
-      .padding(32)
-      .frame(maxWidth: 560, alignment: .leading)
-      .background(RoundedRectangle(cornerRadius: 16, style: .continuous).fill(OtusPalette.elevatedSurface))
-      .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous).strokeBorder(OtusPalette.hairline, lineWidth: 0.75))
-      Spacer()
+      OtusActionPill(title: "Do 10 More") {
+        state.continuePastDailyGoal()
+      }
+      Button {
+        state.dismissGoalMilestoneBanner()
+      } label: {
+        Image(systemName: "xmark")
+          .font(.system(size: 11, weight: .semibold))
+          .foregroundStyle(OtusPalette.mutedText)
+          .frame(width: 22, height: 22)
+          .background(Circle().fill(OtusPalette.elevatedSurface.opacity(0.8)))
+      }
+      .buttonStyle(.plain)
+      .accessibilityLabel("Dismiss daily milestone banner")
     }
-    .padding(36)
+    .padding(.horizontal, 24)
+    .padding(.vertical, 10)
+    .background(OtusPalette.mossSoft.opacity(0.85))
   }
 
   // MARK: - Empty Queue
 
   private var emptyQueueView: some View {
-    VStack(spacing: 0) {
+    let totalSkipped = state.skippedDecisionCount + state.skippedIds.count
+    return VStack(spacing: 0) {
       Spacer()
       VStack(alignment: .leading, spacing: 16) {
         HStack(spacing: 10) {
@@ -1600,8 +2229,8 @@ struct QueueView: View {
               state.selectedSection = .pending
             }
           }
-          if !state.skippedIds.isEmpty {
-            OtusActionPill(title: "Bring Back \(state.skippedIds.count) Skipped") {
+          if totalSkipped > 0 {
+            OtusActionPill(title: "Bring Back \(totalSkipped) Skipped") {
               state.resetSkipped()
             }
           }

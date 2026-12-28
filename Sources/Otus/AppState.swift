@@ -32,15 +32,51 @@ enum OtusSection: String, CaseIterable, Identifiable {
   }
 }
 
-struct UndoSnapshot {
-  let label: String
+struct UndoEntry {
   let noteId: String
   let previousDecision: NoteDecision?
-  let createdActionIds: [String]
-  let restoredAsSkippedRemoved: Bool
-  var extraDecisions: [(noteId: String, previousDecision: NoteDecision?)] = []
+  var createdActionIds: [String] = []
   var recreatePendingActions: [PendingAction] = []
-  var decrementsSessionCount: Bool = true
+}
+
+struct UndoSnapshot {
+  let label: String
+  let entries: [UndoEntry]
+  var decrementsSessionCount: Int = 1
+
+  init(
+    label: String,
+    entries: [UndoEntry],
+    decrementsSessionCount: Int = 1
+  ) {
+    self.label = label
+    self.entries = entries
+    self.decrementsSessionCount = decrementsSessionCount
+  }
+
+  init(
+    label: String,
+    noteId: String,
+    previousDecision: NoteDecision?,
+    createdActionIds: [String] = [],
+    restoredAsSkippedRemoved: Bool = true,
+    extraDecisions: [(noteId: String, previousDecision: NoteDecision?)] = [],
+    recreatePendingActions: [PendingAction] = [],
+    decrementsSessionCount: Bool = true
+  ) {
+    var list = [UndoEntry(
+      noteId: noteId,
+      previousDecision: previousDecision,
+      createdActionIds: createdActionIds,
+      recreatePendingActions: recreatePendingActions
+    )]
+    for extra in extraDecisions {
+      list.append(UndoEntry(noteId: extra.noteId, previousDecision: extra.previousDecision))
+    }
+    self.label = label
+    self.entries = list
+    self.decrementsSessionCount = decrementsSessionCount ? 1 : 0
+  }
 }
 
 @Observable
@@ -53,6 +89,8 @@ final class AppState {
   private var warmCacheTask: Task<Void, Never>? = nil
   private var warmCacheGeneration: UUID? = nil
   private var duplicateRefreshTask: Task<Void, Never>? = nil
+  private var selectionHydrationTask: Task<Void, Never>? = nil
+  private var pendingSyncTask: Task<Void, Never>? = nil
 
   // Persistent DB Warning (shown as a non-dismissible banner when disk SQLite fails to open)
   var databaseFallbackWarning: String? = nil
@@ -92,6 +130,9 @@ final class AppState {
 
   // Queue, Decisions, Proposals & Pending Sync Actions
   let dailyGoal: Int = 10
+  var queueViewMode: QueueViewMode = .overview
+  var queueSearchQuery: String = ""
+  var queueSort: QueueSortOrder = .priority
   var selectedFilter: QueueFilter = .all
   var decisions: [String: NoteDecision] = [:]
   var skippedIds: Set<String> = []
@@ -100,15 +141,35 @@ final class AppState {
   var queue: [QueueCandidate] = []
   var filterCounts: [QueueFilter: Int] = [:]
   var pinnedCandidateId: String? = nil
+  var selectedCandidateIds: Set<String> = []
   var isEditingQueueDraft: Bool = false
   var hasPendingQueueResort: Bool = false
   var sessionReviewedCount: Int = 0
   var nextGoalThreshold: Int = 10
-  var showSessionCompleteCard: Bool = false
+  var showGoalMilestoneBanner: Bool = false
+
+  var selectedCandidateId: String? {
+    get { pinnedCandidateId }
+    set { pinnedCandidateId = newValue }
+  }
+
+  var displayedQueue: [QueueCandidate] {
+    PruningEngine.filterAndSortQueue(
+      queue,
+      query: queueSearchQuery,
+      sort: queueSort,
+      notesById: notesById,
+      today: .today()
+    )
+  }
 
   var todayReviewedCount: Int {
     let today = CalendarDay.today()
-    return decisions.values.filter { $0.decidedDay == today }.count
+    return decisions.values.filter { $0.decidedDay == today && $0.status != .skipped }.count
+  }
+
+  var skippedDecisionCount: Int {
+    decisions.values.filter { $0.status == .skipped }.count
   }
 
   var reworkCount: Int {
@@ -231,11 +292,39 @@ final class AppState {
   }
 
   var currentCandidate: QueueCandidate? {
+    let visible = displayedQueue
     if let pinnedCandidateId,
+       let pinned = visible.first(where: { $0.id == pinnedCandidateId }) {
+      return pinned
+    }
+    if isEditingQueueDraft,
+       let pinnedCandidateId,
        let pinned = queue.first(where: { $0.id == pinnedCandidateId }) {
       return pinned
     }
-    return queue.first
+    return visible.first
+  }
+
+  func toggleQueueViewMode() {
+    queueViewMode = queueViewMode == .overview ? .focus : .overview
+  }
+
+  func selectCandidate(_ id: String?) {
+    pinnedCandidateId = id
+    if let id {
+      selectedCandidateIds = [id]
+    } else {
+      selectedCandidateIds.removeAll()
+    }
+    hydrateUpcomingCandidates()
+  }
+
+  func stepCandidate(delta: Int) {
+    let visible = displayedQueue
+    guard !visible.isEmpty else { return }
+    let currentIdx = currentCandidate.flatMap { cur in visible.firstIndex(where: { $0.id == cur.id }) } ?? 0
+    let targetIdx = max(0, min(visible.count - 1, currentIdx + delta))
+    selectCandidate(visible[targetIdx].id)
   }
 
   var hydratedBodyCount: Int {
@@ -330,6 +419,7 @@ final class AppState {
   func selectFilter(_ filter: QueueFilter) {
     selectedFilter = filter
     pinnedCandidateId = nil
+    selectedCandidateIds.removeAll()
     rebuildQueue(preserveOrder: false)
     hydrateUpcomingCandidates()
   }
@@ -401,35 +491,60 @@ final class AppState {
       queue = freshQueue
     }
 
+    let visibleIds = Set(displayedQueue.map(\.id))
+    selectedCandidateIds = selectedCandidateIds.intersection(visibleIds)
+
     if let pinned = pinnedCandidateId, queue.contains(where: { $0.id == pinned }) {
       // keep existing pin
     } else {
-      pinnedCandidateId = queue.first?.id
+      pinnedCandidateId = displayedQueue.first?.id ?? queue.first?.id
+    }
+    if selectedCandidateIds.isEmpty, let pinned = pinnedCandidateId, visibleIds.contains(pinned) {
+      selectedCandidateIds = [pinned]
     }
   }
 
   func resetSkipped() {
-    skippedIds = []
-    rebuildQueue()
-    hydrateUpcomingCandidates()
-    showToast("Brought skipped notes back into the queue")
+    let skippedNotes = decisions.values.filter { $0.status == .skipped }.map(\.noteId)
+    do {
+      if !skippedNotes.isEmpty {
+        try store.inTransaction {
+          for noteId in skippedNotes {
+            try store.deleteDecision(noteId: noteId)
+          }
+        }
+        for noteId in skippedNotes {
+          decisions.removeValue(forKey: noteId)
+        }
+      }
+      skippedIds = []
+      rebuildQueue()
+      hydrateUpcomingCandidates()
+      showToast("Brought skipped notes back into the queue")
+    } catch {
+      showToast(error.localizedDescription, warning: true)
+    }
+  }
+
+  func dismissGoalMilestoneBanner() {
+    showGoalMilestoneBanner = false
   }
 
   func continuePastDailyGoal() {
     nextGoalThreshold = todayReviewedCount + dailyGoal
-    showSessionCompleteCard = false
+    showGoalMilestoneBanner = false
     hydrateUpcomingCandidates()
   }
 
   private func resetGoalThresholdForCurrentCount() {
     let done = todayReviewedCount
     nextGoalThreshold = ((done / dailyGoal) + 1) * dailyGoal
-    showSessionCompleteCard = false
+    showGoalMilestoneBanner = false
   }
 
   private func checkDailyGoalMilestone() {
     if todayReviewedCount >= nextGoalThreshold {
-      showSessionCompleteCard = true
+      showGoalMilestoneBanner = true
     }
   }
 
@@ -723,9 +838,227 @@ final class AppState {
   }
 
   func skipNote(_ note: VaultNote) {
-    skippedIds.insert(note.id)
-    rebuildQueue()
-    hydrateUpcomingCandidates()
+    skipCandidate(note)
+  }
+
+  func skipCandidate(_ note: VaultNote) {
+    let today = CalendarDay.today()
+    let prev = decisions[note.id]
+    let decision = NoteDecision(
+      noteId: note.id,
+      noteTitle: note.title,
+      noteObjectType: note.objectType,
+      status: .skipped,
+      detail: "Skipped for later",
+      decidedDay: today,
+      spaceId: currentSpaceId
+    )
+    do {
+      try store.saveDecision(decision)
+      decisions[note.id] = decision
+      skippedIds.remove(note.id)
+      selectedCandidateIds.remove(note.id)
+      rebuildQueue()
+      hydrateUpcomingCandidates()
+
+      pushUndo(UndoSnapshot(
+        label: "Skip",
+        noteId: note.id,
+        previousDecision: prev,
+        decrementsSessionCount: false
+      ))
+      showToast("Skipped \"\(shortTitle(note.title))\"", actionLabel: "Undo") { [weak self] in
+        self?.undoLastAction()
+      }
+    } catch {
+      showToast(error.localizedDescription, warning: true)
+    }
+  }
+
+  // MARK: - Bulk Actions (Overview Multi-Select)
+
+  @discardableResult
+  func bulkKeep(_ ids: Set<String>) -> Int {
+    let targets = displayedQueue.compactMap { candidate -> VaultNote? in
+      guard ids.contains(candidate.id), decisions[candidate.id] == nil else { return nil }
+      return notesById[candidate.id] ?? candidate.note
+    }
+    guard !targets.isEmpty else { return 0 }
+
+    let today = CalendarDay.today()
+    var newDecisions: [NoteDecision] = []
+    var entries: [UndoEntry] = []
+    newDecisions.reserveCapacity(targets.count)
+    entries.reserveCapacity(targets.count)
+
+    for note in targets {
+      entries.append(UndoEntry(noteId: note.id, previousDecision: decisions[note.id]))
+      newDecisions.append(NoteDecision(
+        noteId: note.id,
+        noteTitle: note.title,
+        noteObjectType: note.objectType,
+        status: .kept,
+        detail: "Kept (bulk action)",
+        decidedDay: today,
+        spaceId: currentSpaceId
+      ))
+    }
+
+    do {
+      try store.commitBulkDecisions(newDecisions)
+      for d in newDecisions {
+        decisions[d.noteId] = d
+        selectedCandidateIds.remove(d.noteId)
+      }
+      sessionReviewedCount += newDecisions.count
+      rebuildQueue()
+      checkDailyGoalMilestone()
+      hydrateUpcomingCandidates()
+
+      pushUndo(UndoSnapshot(
+        label: "Keep \(newDecisions.count) Notes",
+        entries: entries,
+        decrementsSessionCount: newDecisions.count
+      ))
+      showToast("Kept \(newDecisions.count) note\(newDecisions.count == 1 ? "" : "s")", actionLabel: "Undo") { [weak self] in
+        self?.undoLastAction()
+      }
+      return newDecisions.count
+    } catch {
+      showToast(error.localizedDescription, warning: true)
+      return 0
+    }
+  }
+
+  @discardableResult
+  func bulkSkip(_ ids: Set<String>) -> Int {
+    let targets = displayedQueue.compactMap { candidate -> VaultNote? in
+      guard ids.contains(candidate.id), decisions[candidate.id] == nil else { return nil }
+      return notesById[candidate.id] ?? candidate.note
+    }
+    guard !targets.isEmpty else { return 0 }
+
+    let today = CalendarDay.today()
+    var newDecisions: [NoteDecision] = []
+    var entries: [UndoEntry] = []
+    newDecisions.reserveCapacity(targets.count)
+    entries.reserveCapacity(targets.count)
+
+    for note in targets {
+      entries.append(UndoEntry(noteId: note.id, previousDecision: decisions[note.id]))
+      newDecisions.append(NoteDecision(
+        noteId: note.id,
+        noteTitle: note.title,
+        noteObjectType: note.objectType,
+        status: .skipped,
+        detail: "Skipped for later (bulk action)",
+        decidedDay: today,
+        spaceId: currentSpaceId
+      ))
+    }
+
+    do {
+      try store.commitBulkDecisions(newDecisions)
+      for d in newDecisions {
+        decisions[d.noteId] = d
+        skippedIds.remove(d.noteId)
+        selectedCandidateIds.remove(d.noteId)
+      }
+      rebuildQueue()
+      hydrateUpcomingCandidates()
+
+      pushUndo(UndoSnapshot(
+        label: "Skip \(newDecisions.count) Notes",
+        entries: entries,
+        decrementsSessionCount: 0
+      ))
+      showToast("Skipped \(newDecisions.count) note\(newDecisions.count == 1 ? "" : "s")", actionLabel: "Undo") { [weak self] in
+        self?.undoLastAction()
+      }
+      return newDecisions.count
+    } catch {
+      showToast(error.localizedDescription, warning: true)
+      return 0
+    }
+  }
+
+  @discardableResult
+  func bulkTrash(_ ids: Set<String>) -> (queued: Int, blocked: Int) {
+    let targets = displayedQueue.compactMap { candidate -> VaultNote? in
+      guard ids.contains(candidate.id), decisions[candidate.id] == nil else { return nil }
+      return notesById[candidate.id] ?? candidate.note
+    }
+    guard !targets.isEmpty else { return (0, 0) }
+
+    let today = CalendarDay.today()
+    var newDecisions: [NoteDecision] = []
+    var newActions: [PendingAction] = []
+    var entries: [UndoEntry] = []
+    var blocked = 0
+
+    for note in targets {
+      if trashBlockReason(for: note.id) != nil {
+        blocked += 1
+        continue
+      }
+      let action = PendingAction(
+        kind: .trash,
+        sourceNoteId: note.id,
+        sourceTitle: note.title,
+        sourceObjectType: note.objectType,
+        createdDay: today,
+        spaceId: currentSpaceId
+      )
+      newActions.append(action)
+      entries.append(UndoEntry(
+        noteId: note.id,
+        previousDecision: decisions[note.id],
+        createdActionIds: [action.id]
+      ))
+      newDecisions.append(NoteDecision(
+        noteId: note.id,
+        noteTitle: note.title,
+        noteObjectType: note.objectType,
+        status: .trashed,
+        detail: "Queued for Capacities Trash (bulk action)",
+        decidedDay: today,
+        spaceId: currentSpaceId
+      ))
+    }
+
+    guard !newDecisions.isEmpty else {
+      showToast("All \(blocked) selected note\(blocked == 1 ? "" : "s") are blocked from Trash (active merge target or already queued).", warning: true)
+      return (0, blocked)
+    }
+
+    do {
+      try store.commitBulkTrash(decisions: newDecisions, trashActions: newActions)
+      for d in newDecisions {
+        decisions[d.noteId] = d
+        selectedCandidateIds.remove(d.noteId)
+      }
+      allActions = try store.loadPendingActions(forSpaceId: isSampleMode ? nil : currentSpaceId)
+      sessionReviewedCount += newDecisions.count
+      rebuildQueue()
+      checkDailyGoalMilestone()
+      hydrateUpcomingCandidates()
+
+      pushUndo(UndoSnapshot(
+        label: "Trash \(newDecisions.count) Notes",
+        entries: entries,
+        decrementsSessionCount: newDecisions.count
+      ))
+      let msg = blocked > 0
+        ? "Queued \(newDecisions.count) for Trash (\(blocked) blocked merge target\(blocked == 1 ? "" : "s") skipped)"
+        : "Queued \(newDecisions.count) note\(newDecisions.count == 1 ? "" : "s") for Trash"
+      showToast(msg, actionLabel: "Undo") { [weak self] in
+        self?.undoLastAction()
+      }
+      return (newDecisions.count, blocked)
+    } catch {
+      showToast(error.localizedDescription, warning: true)
+      return (0, blocked)
+    }
   }
 
   func restoreDecisionToQueue(_ decision: NoteDecision) {
@@ -1404,32 +1737,28 @@ final class AppState {
 
   func undoLastAction() {
     guard let snap = undoStack.popLast() else { return }
+    let batchEntries = snap.entries.map {
+      (
+        noteId: $0.noteId,
+        previousDecision: $0.previousDecision,
+        deletePendingIds: $0.createdActionIds,
+        recreatePendingActions: $0.recreatePendingActions
+      )
+    }
     do {
-      try store.inTransaction {
-        try store.applyUndo(
-          noteId: snap.noteId,
-          previousDecision: snap.previousDecision,
-          deletePendingIds: snap.createdActionIds,
-          recreatePendingActions: snap.recreatePendingActions
-        )
-        for extra in snap.extraDecisions {
-          try store.restoreDecision(extra.previousDecision, for: extra.noteId)
-        }
+      try store.applyBatchUndo(batchEntries)
+      for entry in snap.entries {
+        skippedIds.remove(entry.noteId)
       }
-      if snap.restoredAsSkippedRemoved {
-        skippedIds.remove(snap.noteId)
-        for extra in snap.extraDecisions {
-          skippedIds.remove(extra.noteId)
-        }
+      sessionReviewedCount = max(0, sessionReviewedCount - snap.decrementsSessionCount)
+      if let firstId = snap.entries.first?.noteId {
+        pinnedCandidateId = firstId
+        selectedCandidateIds = Set(snap.entries.map(\.noteId))
       }
-      if snap.decrementsSessionCount {
-        sessionReviewedCount = max(0, sessionReviewedCount - 1)
-      }
-      pinnedCandidateId = snap.noteId
       reloadState()
       hydrateUpcomingCandidates()
       if todayReviewedCount < nextGoalThreshold {
-        showSessionCompleteCard = false
+        showGoalMilestoneBanner = false
       }
       showToast("Undid \(snap.label)")
     } catch {
@@ -1512,6 +1841,10 @@ final class AppState {
   private func resetTransientStateForSpaceChange() {
     duplicateRefreshTask?.cancel()
     duplicateRefreshTask = nil
+    selectionHydrationTask?.cancel()
+    selectionHydrationTask = nil
+    pendingSyncTask?.cancel()
+    pendingSyncTask = nil
     undoStack.removeAll()
     skippedIds.removeAll()
     hydratingNoteIds.removeAll()
@@ -1520,10 +1853,12 @@ final class AppState {
     syncProgress = nil
     warmCacheProgress = nil
     pinnedCandidateId = nil
+    selectedCandidateIds.removeAll()
+    queueSearchQuery = ""
     hasPendingQueueResort = false
     isEditingQueueDraft = false
     showSyncConfirmation = false
-    showSessionCompleteCard = false
+    showGoalMilestoneBanner = false
     lastMirrorExportResult = nil
     lastMirrorExportURL = nil
     sessionReviewedCount = 0
@@ -1634,6 +1969,11 @@ final class AppState {
     }
   }
 
+  func cancelPendingSync() {
+    pendingSyncTask?.cancel()
+    pendingSyncTask = nil
+  }
+
   private func runPendingSync(actions pending: [PendingAction]) {
     guard !isSyncingPending else { return }
     guard !pending.isEmpty else { return }
@@ -1649,18 +1989,32 @@ final class AppState {
     cancelWarmCache()
     let contextGen = storeContextGeneration
     isSyncingPending = true
+    syncProgress = SyncProgress(
+      phase: "Syncing \(pending.count) change\(pending.count == 1 ? "" : "s")…",
+      completed: 0,
+      total: pending.count
+    )
     let client = CapacitiesAPIClient(token: token)
     let localStore = store
 
-    Task { [weak self] in
+    pendingSyncTask = Task { [weak self] in
       guard let self else { return }
       let report = await PendingSyncEngine.syncPending(
         actions: pending,
         client: client,
-        store: localStore
+        store: localStore,
+        pacingDelayNs: 2_200_000_000,
+        onProgress: { progress in
+          Task { @MainActor [weak self] in
+            guard let self, self.storeContextGeneration == contextGen else { return }
+            self.syncProgress = progress
+          }
+        }
       )
       guard self.storeContextGeneration == contextGen else { return }
+      self.pendingSyncTask = nil
       self.isSyncingPending = false
+      self.syncProgress = nil
       self.loadFromLocalSQLiteCache(reloadDecisionsAndActions: true)
 
       if report.failedItems.isEmpty {
@@ -1718,10 +2072,26 @@ final class AppState {
   }
 
   func hydrateUpcomingCandidates() {
-    for candidate in queue.prefix(2) {
-      hydrateNoteIfNeeded(candidate.note.id)
-      if let partnerId = candidate.duplicatePartnerId {
-        hydrateNoteIfNeeded(partnerId)
+    // API budget gate: hydrate ONLY the currently selected candidate (+ its eligible duplicate partner),
+    // debounced so rapid arrow-key stepping across 41+ rows never bursts API requests.
+    selectionHydrationTask?.cancel()
+    guard selectedCandidateIds.count <= 1, let candidate = currentCandidate else { return }
+    let noteId = candidate.note.id
+    let partnerId: String? = {
+      guard let pid = candidate.duplicatePartnerId,
+            !isNoteTrashedOrMerged(pid),
+            !isPendingTrashSource(pid) else {
+        return nil
+      }
+      return pid
+    }()
+    let contextGen = storeContextGeneration
+    selectionHydrationTask = Task { [weak self] in
+      try? await Task.sleep(for: .milliseconds(120))
+      guard !Task.isCancelled, let self, self.storeContextGeneration == contextGen else { return }
+      self.hydrateNoteIfNeeded(noteId)
+      if let partnerId {
+        self.hydrateNoteIfNeeded(partnerId)
       }
     }
   }

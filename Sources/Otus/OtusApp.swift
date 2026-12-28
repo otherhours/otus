@@ -82,6 +82,14 @@ struct OtusApp: App {
 
         Divider()
 
+        Button(appState.queueViewMode == .overview ? "Switch to Focus Mode" : "Switch to Queue Overview") {
+          appState.toggleQueueViewMode()
+        }
+        .keyboardShortcut("l", modifiers: [.command])
+        .disabled(appState.selectedSection != .queue)
+
+        Divider()
+
         Button(appState.showSidebar ? "Hide Sidebar" : "Show Sidebar") {
           appState.showSidebar.toggle()
         }

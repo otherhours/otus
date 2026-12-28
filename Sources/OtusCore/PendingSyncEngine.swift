@@ -104,7 +104,8 @@ public enum PendingSyncEngine {
     client: CapacitiesAPIClient,
     store: SQLiteStore,
     today: CalendarDay = .today(),
-    pacingDelayNs: UInt64 = 0
+    pacingDelayNs: UInt64 = 0,
+    onProgress: (@Sendable (SyncProgress) -> Void)? = nil
   ) async -> PendingSyncReport {
     let pending = actions
       .enumerated()
@@ -117,16 +118,23 @@ public enum PendingSyncEngine {
       }
       .map(\.element)
 
+    let totalCount = pending.count
+    var processedCount = 0
     var syncedIds: [String] = []
     var failedItems: [(id: String, reason: String)] = []
     var failedPairGroups = Set<String>()
     var succeededAppendTargetIds = Set<String>()
     var hasAttemptedRemote = false
 
+    func emitProgress(_ phase: String) {
+      onProgress?(SyncProgress(phase: phase, completed: processedCount, total: totalCount))
+    }
+
     func waitForPacingIfNeeded() async throws {
       try Task.checkCancellation()
       if hasAttemptedRemote && pacingDelayNs > 0 {
         try await Task.sleep(nanoseconds: pacingDelayNs)
+        try Task.checkCancellation()
       }
       hasAttemptedRemote = true
     }
@@ -151,7 +159,11 @@ public enum PendingSyncEngine {
     let hubs = pending.filter { $0.kind == .createHub }
     for action in hubs {
       if Task.isCancelled { break }
-      guard let current = liveActionIfStillPending(action) else { continue }
+      guard let current = liveActionIfStillPending(action) else {
+        processedCount += 1
+        continue
+      }
+      emitProgress("Syncing \(processedCount + 1) of \(totalCount): \(current.kind.label)…")
       let idempotencyKey = "otus-hub-\(current.id)"
       do {
         guard let structureId = current.targetStructureId, !structureId.isEmpty else {
@@ -176,13 +188,19 @@ public enum PendingSyncEngine {
         try? store.setPendingActionError(id: current.id, error: msg)
         failedItems.append((current.id, msg))
       }
+      processedCount += 1
+      emitProgress("Synced \(syncedIds.count) of \(totalCount)…")
     }
 
     // 2. Run section appends
     let appends = pending.filter { $0.kind == .appendSection }
     for action in appends {
       if Task.isCancelled { break }
-      guard let current = liveActionIfStillPending(action) else { continue }
+      guard let current = liveActionIfStillPending(action) else {
+        processedCount += 1
+        continue
+      }
+      emitProgress("Syncing \(processedCount + 1) of \(totalCount): \(current.kind.label)…")
       let idempotencyKey = "otus-append-\(current.id)"
       do {
         guard let targetId = current.targetNoteId, !targetId.isEmpty else {
@@ -215,13 +233,19 @@ public enum PendingSyncEngine {
         try? store.setPendingActionError(id: current.id, error: msg)
         failedItems.append((current.id, msg))
       }
+      processedCount += 1
+      emitProgress("Synced \(syncedIds.count) of \(totalCount)…")
     }
 
     // 3. Run all merge appends BEFORE any trash action
     let merges = pending.filter { $0.kind == .mergeAppend }
     for action in merges {
       if Task.isCancelled { break }
-      guard let current = liveActionIfStillPending(action) else { continue }
+      guard let current = liveActionIfStillPending(action) else {
+        processedCount += 1
+        continue
+      }
+      emitProgress("Syncing \(processedCount + 1) of \(totalCount): \(current.kind.label)…")
       let idempotencyKey = "otus-merge-\(current.id)"
       do {
         guard let targetId = current.targetNoteId, !targetId.isEmpty else {
@@ -266,17 +290,25 @@ public enum PendingSyncEngine {
         try? store.setPendingActionError(id: current.id, error: msg)
         failedItems.append((current.id, msg))
       }
+      processedCount += 1
+      emitProgress("Synced \(syncedIds.count) of \(totalCount)…")
     }
 
     // 4. Run trash actions (skipping any whose paired merge append failed OR that are targeted by an append/merge!)
     let trashes = pending.filter { $0.kind == .trash }
     for action in trashes {
       if Task.isCancelled { break }
-      guard let current = liveActionIfStillPending(action) else { continue }
+      guard let current = liveActionIfStillPending(action) else {
+        processedCount += 1
+        continue
+      }
+      emitProgress("Syncing \(processedCount + 1) of \(totalCount): \(current.kind.label)…")
       if let pairId = current.pairGroupId, failedPairGroups.contains(pairId) {
         let msg = "Skipped Trash because merging into target failed."
         try? store.setPendingActionError(id: current.id, error: msg)
         failedItems.append((current.id, msg))
+        processedCount += 1
+        emitProgress("Synced \(syncedIds.count) of \(totalCount)…")
         continue
       }
 
@@ -290,6 +322,8 @@ public enum PendingSyncEngine {
         let msg = "Skipped Trash because a pending merge or section append targets this note."
         try? store.setPendingActionError(id: current.id, error: msg)
         failedItems.append((current.id, msg))
+        processedCount += 1
+        emitProgress("Synced \(syncedIds.count) of \(totalCount)…")
         continue
       }
 
@@ -310,6 +344,16 @@ public enum PendingSyncEngine {
         try? store.setPendingActionError(id: current.id, error: msg)
         failedItems.append((current.id, msg))
       }
+      processedCount += 1
+      emitProgress("Synced \(syncedIds.count) of \(totalCount)…")
+    }
+
+    if !Task.isCancelled && totalCount > 0 {
+      emitProgress(
+        failedItems.isEmpty
+          ? "Synced \(syncedIds.count) changes"
+          : "Finished with \(failedItems.count) issue\(failedItems.count == 1 ? "" : "s")"
+      )
     }
 
     return PendingSyncReport(syncedIds: syncedIds, failedItems: failedItems)

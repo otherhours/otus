@@ -929,6 +929,49 @@ public final class SQLiteStore {
     }
   }
 
+  public func commitBulkDecisions(_ decisions: [NoteDecision]) throws {
+    guard !decisions.isEmpty else { return }
+    try inTransaction {
+      for decision in decisions {
+        try saveDecision(decision)
+      }
+    }
+  }
+
+  public func commitBulkTrash(
+    decisions: [NoteDecision],
+    trashActions: [PendingAction]
+  ) throws {
+    guard !decisions.isEmpty || !trashActions.isEmpty else { return }
+    try inTransaction {
+      for action in trashActions {
+        try savePendingAction(action)
+      }
+      for decision in decisions {
+        try saveDecision(decision)
+      }
+    }
+  }
+
+  public func applyBatchUndo(
+    _ entries: [(noteId: String, previousDecision: NoteDecision?, deletePendingIds: [String], recreatePendingActions: [PendingAction])]
+  ) throws {
+    guard !entries.isEmpty else { return }
+    try inTransaction {
+      for entry in entries {
+        try restoreDecision(entry.previousDecision, for: entry.noteId)
+        for id in entry.deletePendingIds {
+          try deletePendingAction(id: id)
+        }
+      }
+      for entry in entries {
+        for action in entry.recreatePendingActions {
+          try savePendingAction(action)
+        }
+      }
+    }
+  }
+
   public func clearSyncedPendingActions(forSpaceId spaceId: String? = nil) throws {
     try inTransaction {
       if let spaceId, !spaceId.isEmpty {
