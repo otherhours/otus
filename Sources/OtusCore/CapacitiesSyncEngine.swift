@@ -12,6 +12,10 @@ public enum CapacitiesSyncEngine {
     public let wasIncremental: Bool
   }
 
+  private static let uuidRegex = try? NSRegularExpression(
+    pattern: #"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"#
+  )
+
   /// Syncs space metadata, structures, and object index into local SQLite.
   public static func syncIndex(
     client: CapacitiesAPIClient,
@@ -25,10 +29,10 @@ public enum CapacitiesSyncEngine {
 
     onProgress(SyncProgress(phase: "Loading object types…"))
     let structures = try await client.fetchStructures()
-    try store.saveStructures(structures)
 
     let typeNameById = Dictionary(uniqueKeysWithValues: structures.map { ($0.id, $0.title) })
-    let nowISO = ISO8601DateFormatter().string(from: Date())
+    let isoFormatter = ISO8601DateFormatter()
+    let nowISO = isoFormatter.string(from: Date())
 
     let shouldDoIncremental = !forceFull
       && existingSpace?.id == remoteSpace.id
@@ -36,23 +40,38 @@ public enum CapacitiesSyncEngine {
       && (existingSpace?.lastDeltaSyncISO ?? existingSpace?.lastFullSyncISO) != nil
 
     if shouldDoIncremental, let sinceISO = existingSpace?.lastDeltaSyncISO ?? existingSpace?.lastFullSyncISO {
+      let queryFromISO: String
+      if let sinceDate = parseISO8601Date(sinceISO) {
+        queryFromISO = isoFormatter.string(from: sinceDate.addingTimeInterval(-60))
+      } else {
+        queryFromISO = sinceISO
+      }
+
       onProgress(SyncProgress(phase: "Checking edits since last sync…"))
       var changed: [(summary: CapacitiesObjectSummary, objectType: String, collections: [String])] = []
       var cursor: String? = nil
+      var seenCursors = Set<String>()
 
       repeat {
-        let page = try await client.listObjectsModifiedSince(fromISO: sinceISO, mode: "lastUpdated", cursor: cursor, pageSize: 100)
+        try Task.checkCancellation()
+        let page = try await client.listObjectsModifiedSince(
+          fromISO: queryFromISO,
+          mode: "lastUpdated",
+          cursor: cursor,
+          pageSize: 100
+        )
         for item in page.results {
           let typeName = typeNameById[item.structureId] ?? friendlyBuiltInName(item.structureId)
           changed.append((item, typeName, []))
         }
-        cursor = page.hasMore ? page.nextCursor : nil
+        let next = page.hasMore ? page.nextCursor : nil
+        if let next, !next.isEmpty, seenCursors.insert(next).inserted {
+          cursor = next
+        } else {
+          cursor = nil
+        }
         onProgress(SyncProgress(phase: "Syncing \(changed.count) updated objects…", completed: changed.count, total: changed.count))
       } while cursor != nil
-
-      if !changed.isEmpty {
-        try store.upsertObjectSummaries(changed, invalidateBodies: true)
-      }
 
       let updatedSpace = CapacitiesSpace(
         id: remoteSpace.id,
@@ -60,7 +79,13 @@ public enum CapacitiesSyncEngine {
         lastFullSyncISO: existingSpace?.lastFullSyncISO,
         lastDeltaSyncISO: nowISO
       )
-      try store.saveSpace(updatedSpace)
+      try store.inTransaction {
+        try store.saveStructures(structures)
+        if !changed.isEmpty {
+          try store.upsertObjectSummaries(changed, invalidateBodies: true)
+        }
+        try store.saveSpace(updatedSpace)
+      }
 
       return IndexSyncSummary(
         space: updatedSpace,
@@ -70,13 +95,11 @@ public enum CapacitiesSyncEngine {
       )
     }
 
-    // Full space index sync across all content structures
-    if let existingSpace, existingSpace.id != remoteSpace.id {
-      try store.clearCapacitiesCache()
-    }
-
+    // Full space index sync across all content structures.
+    // Stage everything in memory first so a failed or cancelled sync never wipes the existing cache.
     let contentStructures = structures.filter { !$0.isSystemMetaStructure }
     var allEntries: [(summary: CapacitiesObjectSummary, objectType: String, collections: [String])] = []
+    var seenIds = Set<String>()
     var collectionMembers: [String: Set<String>] = [:]
     var requestCount = 0
 
@@ -89,16 +112,24 @@ public enum CapacitiesSyncEngine {
       ))
 
       var cursor: String? = nil
+      var seenCursors = Set<String>()
       repeat {
+        try Task.checkCancellation()
         if requestCount > 0 && requestCount % 24 == 0 {
           try await Task.sleep(for: .milliseconds(350))
         }
         let page = try await client.listObjects(structureId: structure.id, cursor: cursor, pageSize: 100)
         requestCount += 1
         for item in page.results {
+          seenIds.insert(item.id)
           allEntries.append((item, structure.title, []))
         }
-        cursor = page.hasMore ? page.nextCursor : nil
+        let next = page.hasMore ? page.nextCursor : nil
+        if let next, !next.isEmpty, seenCursors.insert(next).inserted {
+          cursor = next
+        } else {
+          cursor = nil
+        }
       } while cursor != nil
     }
 
@@ -113,11 +144,11 @@ public enum CapacitiesSyncEngine {
       }
     }
 
+    try Task.checkCancellation()
+
     let enriched = allEntries.map { entry in
       (entry.summary, entry.objectType, Array(collectionMembers[entry.summary.id] ?? []).sorted())
     }
-
-    try store.upsertObjectSummaries(enriched, invalidateBodies: false)
 
     let updatedSpace = CapacitiesSpace(
       id: remoteSpace.id,
@@ -125,7 +156,19 @@ public enum CapacitiesSyncEngine {
       lastFullSyncISO: nowISO,
       lastDeltaSyncISO: nowISO
     )
-    try store.saveSpace(updatedSpace)
+
+    try store.inTransaction {
+      if let existingSpace, existingSpace.id != remoteSpace.id {
+        try store.clearCapacitiesCache()
+      }
+      try store.saveStructures(structures)
+      try store.upsertObjectSummaries(enriched, invalidateBodies: false)
+      // Avoid soft-deleting an entire non-empty cache if an API glitch returns 0 objects.
+      if !seenIds.isEmpty {
+        try store.tombstoneObjectsNotIn(ids: seenIds)
+      }
+      try store.saveSpace(updatedSpace)
+    }
 
     onProgress(SyncProgress(
       phase: "Indexed \(enriched.count) objects",
@@ -149,9 +192,30 @@ public enum CapacitiesSyncEngine {
   ) async throws -> VaultNote? {
     let mdResp = try await client.fetchObjectMarkdown(id: note.id)
 
-    var backlinkIds: [String] = []
-    if let blResp = try? await client.fetchBacklinks(id: note.id, pageSize: 100) {
-      backlinkIds = blResp.results.map(\.id)
+    var backlinkIds: [String]? = nil
+    do {
+      var collected = Set<String>()
+      var cursor: String? = nil
+      var seenCursors = Set<String>()
+      repeat {
+        try Task.checkCancellation()
+        let blResp = try await client.fetchBacklinks(id: note.id, cursor: cursor, pageSize: 100)
+        for item in blResp.results {
+          collected.insert(item.id)
+        }
+        let next = blResp.hasMore ? blResp.nextCursor : nil
+        if let next, !next.isEmpty, seenCursors.insert(next).inserted {
+          cursor = next
+        } else {
+          cursor = nil
+        }
+      } while cursor != nil
+      backlinkIds = collected.sorted()
+    } catch is CancellationError {
+      throw CancellationError()
+    } catch {
+      // Preserve previously cached inbound links and do not mark links_hydrated = 1 on transient failure.
+      backlinkIds = nil
     }
 
     let outboundIds = extractCapacitiesUUIDLinks(from: mdResp.markdown, excluding: note.id)
@@ -166,8 +230,7 @@ public enum CapacitiesSyncEngine {
       outboundLinkIds: outboundIds
     )
 
-    let all = try store.loadCachedNotes()
-    return all.first { $0.id == note.id }
+    return try store.loadCachedNote(id: note.id)
   }
 
   /// Rate-limit-polite background cache warmer (~27 req/min, strictly under Capacities' 30/min cap).
@@ -191,18 +254,23 @@ public enum CapacitiesSyncEngine {
         total: pending.count
       ))
 
-      let mdResp = try await client.fetchObjectMarkdown(id: note.id)
-      let outbound = extractCapacitiesUUIDLinks(from: mdResp.markdown, excluding: note.id)
-      try store.saveHydratedObject(
-        id: note.id,
-        structureId: mdResp.structureId,
-        objectType: note.objectType,
-        fallbackTitle: note.title,
-        rawMarkdown: mdResp.markdown,
-        inboundLinkIds: note.inboundLinks,
-        outboundLinkIds: outbound
-      )
-      hydrated += 1
+      do {
+        let mdResp = try await client.fetchObjectMarkdown(id: note.id)
+        let outbound = extractCapacitiesUUIDLinks(from: mdResp.markdown, excluding: note.id)
+        // Pass nil for inboundLinkIds because warming skips /objects/backlinks.
+        try store.saveHydratedObject(
+          id: note.id,
+          structureId: mdResp.structureId,
+          objectType: note.objectType,
+          fallbackTitle: note.title,
+          rawMarkdown: mdResp.markdown,
+          inboundLinkIds: nil,
+          outboundLinkIds: outbound
+        )
+        hydrated += 1
+      } catch CapacitiesAPIError.notFound {
+        try? store.markCachedObjectDeleted(id: note.id)
+      }
 
       if idx < pending.count - 1 && pacingNanoseconds > 0 {
         try await Task.sleep(nanoseconds: pacingNanoseconds)
@@ -215,10 +283,17 @@ public enum CapacitiesSyncEngine {
 
   // MARK: - Helpers
 
+  private static func parseISO8601Date(_ raw: String) -> Date? {
+    let frac = ISO8601DateFormatter()
+    frac.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    if let date = frac.date(from: raw) {
+      return date
+    }
+    return ISO8601DateFormatter().date(from: raw)
+  }
+
   public static func extractCapacitiesUUIDLinks(from markdown: String, excluding selfId: String) -> [String] {
-    guard let regex = try? NSRegularExpression(
-      pattern: #"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"#
-    ) else {
+    guard let regex = uuidRegex else {
       return []
     }
     let ns = markdown as NSString
@@ -226,8 +301,8 @@ public enum CapacitiesSyncEngine {
     var ids = Set<String>()
     let selfLower = selfId.lowercased()
     for m in matches {
-      let id = ns.substring(with: m.range)
-      if id.lowercased() != selfLower {
+      let id = ns.substring(with: m.range).lowercased()
+      if id != selfLower {
         ids.insert(id)
       }
     }

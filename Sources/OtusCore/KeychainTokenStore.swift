@@ -1,9 +1,11 @@
 import Foundation
+import os
 import Security
 
 /// Zero-dependency macOS Keychain storage for the Capacities personal API token.
 /// Never logs or persists credentials in SQLite or UserDefaults.
 public enum KeychainTokenStore {
+  private static let logger = Logger(subsystem: "com.otherhours.otus", category: "keychain")
   private static let service = "com.otherhours.otus.capacities"
   private static let legacyService = "com.otherhours.winnow.capacities"
   private static let account = "personal-api-token"
@@ -43,17 +45,34 @@ public enum KeychainTokenStore {
   }
 
   public static func loadToken() -> String? {
-    if let current = loadToken(forService: service) {
+    do {
+      return try loadTokenChecked()
+    } catch {
+      logger.error("Failed to read Capacities token from Keychain: \(error.localizedDescription, privacy: .public)")
+      return nil
+    }
+  }
+
+  public static func loadTokenChecked() throws -> String? {
+    if let current = try loadTokenChecked(forService: service) {
       return current
     }
-    if let migrated = loadToken(forService: legacyService) {
-      try? saveToken(migrated)
+    if let migrated = try loadTokenChecked(forService: legacyService) {
+      do {
+        try saveToken(migrated)
+        let delStatus = deleteToken(forService: legacyService)
+        if delStatus != errSecSuccess && delStatus != errSecItemNotFound {
+          logger.error("Migrated token saved, but deleting legacy Keychain item failed (\(delStatus, privacy: .public)).")
+        }
+      } catch {
+        logger.error("Keychain migration save failed (keeping legacy entry): \(error.localizedDescription, privacy: .public)")
+      }
       return migrated
     }
     return nil
   }
 
-  private static func loadToken(forService serviceName: String) -> String? {
+  private static func loadTokenChecked(forService serviceName: String) throws -> String? {
     let query: [String: Any] = [
       kSecClass as String: kSecClassGenericPassword,
       kSecAttrService as String: serviceName,
@@ -64,8 +83,13 @@ public enum KeychainTokenStore {
 
     var item: CFTypeRef?
     let status = SecItemCopyMatching(query as CFDictionary, &item)
-    guard status == errSecSuccess,
-          let data = item as? Data,
+    if status == errSecItemNotFound {
+      return nil
+    }
+    guard status == errSecSuccess else {
+      throw CapacitiesAPIError.keychainError(status)
+    }
+    guard let data = item as? Data,
           let token = String(data: data, encoding: .utf8),
           !token.isEmpty else {
       return nil
@@ -75,12 +99,20 @@ public enum KeychainTokenStore {
 
   public static func deleteToken() {
     for serviceName in [service, legacyService] {
-      let query: [String: Any] = [
-        kSecClass as String: kSecClassGenericPassword,
-        kSecAttrService as String: serviceName,
-        kSecAttrAccount as String: account,
-      ]
-      SecItemDelete(query as CFDictionary)
+      let status = deleteToken(forService: serviceName)
+      if status != errSecSuccess && status != errSecItemNotFound {
+        logger.error("Deleting Keychain item failed (\(status, privacy: .public)).")
+      }
     }
+  }
+
+  @discardableResult
+  private static func deleteToken(forService serviceName: String) -> OSStatus {
+    let query: [String: Any] = [
+      kSecClass as String: kSecClassGenericPassword,
+      kSecAttrService as String: serviceName,
+      kSecAttrAccount as String: account,
+    ]
+    return SecItemDelete(query as CFDictionary)
   }
 }

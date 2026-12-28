@@ -183,6 +183,7 @@ public struct VaultNote: Identifiable, Hashable, Sendable {
   public let objectType: String
   public let bodyMarkdown: String
   public let hasLoadedBody: Bool
+  public var hasLoadedLinks: Bool
   public let frontmatter: [String: String]
   public let tags: [String]
   public let collections: [String]
@@ -222,7 +223,8 @@ public struct VaultNote: Identifiable, Hashable, Sendable {
     outboundLinks: [String] = [],
     inboundLinks: [String] = [],
     wordCount: Int = 0,
-    excerpt: String = ""
+    excerpt: String = "",
+    hasLoadedLinks: Bool = true
   ) {
     self.id = id
     self.structureId = structureId
@@ -232,6 +234,7 @@ public struct VaultNote: Identifiable, Hashable, Sendable {
     self.objectType = objectType
     self.bodyMarkdown = bodyMarkdown
     self.hasLoadedBody = hasLoadedBody
+    self.hasLoadedLinks = hasLoadedLinks
     self.frontmatter = frontmatter
     self.tags = tags
     self.collections = collections
@@ -256,7 +259,7 @@ public struct VaultNote: Identifiable, Hashable, Sendable {
   }
 
   public var isUnlinked: Bool {
-    hasLoadedBody && inboundLinks.isEmpty && outboundLinks.isEmpty
+    hasLoadedBody && hasLoadedLinks && inboundLinks.isEmpty && outboundLinks.isEmpty
   }
 
   public var isShortNote: Bool {
@@ -316,7 +319,8 @@ public struct VaultNote: Identifiable, Hashable, Sendable {
       outboundLinks: outbound,
       inboundLinks: inbound,
       wordCount: wordCount,
-      excerpt: excerpt
+      excerpt: excerpt,
+      hasLoadedLinks: true
     )
   }
 }
@@ -424,6 +428,7 @@ public struct NoteDecision: Identifiable, Equatable, Hashable, Codable, Sendable
   public var detail: String
   public var targetNoteId: String?
   public let decidedDay: CalendarDay
+  public var spaceId: String?
 
   public init(
     noteId: String,
@@ -432,7 +437,8 @@ public struct NoteDecision: Identifiable, Equatable, Hashable, Codable, Sendable
     status: NoteDecisionStatus,
     detail: String = "",
     targetNoteId: String? = nil,
-    decidedDay: CalendarDay
+    decidedDay: CalendarDay,
+    spaceId: String? = nil
   ) {
     self.noteId = noteId
     self.noteTitle = noteTitle
@@ -441,6 +447,7 @@ public struct NoteDecision: Identifiable, Equatable, Hashable, Codable, Sendable
     self.detail = detail
     self.targetNoteId = targetNoteId
     self.decidedDay = decidedDay
+    self.spaceId = spaceId
   }
 }
 
@@ -482,6 +489,7 @@ public struct PendingAction: Identifiable, Equatable, Hashable, Codable, Sendabl
   public var syncedDay: CalendarDay?
   public var lastError: String?
   public let targetStructureId: String?
+  public var spaceId: String?
 
   public init(
     id: String = UUID().uuidString,
@@ -498,7 +506,8 @@ public struct PendingAction: Identifiable, Equatable, Hashable, Codable, Sendabl
     status: PendingActionStatus = .pending,
     syncedDay: CalendarDay? = nil,
     lastError: String? = nil,
-    targetStructureId: String? = nil
+    targetStructureId: String? = nil,
+    spaceId: String? = nil
   ) {
     self.id = id
     self.kind = kind
@@ -515,6 +524,7 @@ public struct PendingAction: Identifiable, Equatable, Hashable, Codable, Sendabl
     self.syncedDay = syncedDay
     self.lastError = lastError
     self.targetStructureId = targetStructureId
+    self.spaceId = spaceId
   }
 }
 
@@ -535,6 +545,7 @@ public struct PendingActionGroup: Identifiable, Equatable, Sendable {
   public let isSynced: Bool
   public let lastError: String?
   public let actions: [PendingAction]
+  public let appendSynced: Bool
 
   public init(
     id: String,
@@ -552,7 +563,8 @@ public struct PendingActionGroup: Identifiable, Equatable, Sendable {
     syncedDay: CalendarDay? = nil,
     isSynced: Bool,
     lastError: String? = nil,
-    actions: [PendingAction]
+    actions: [PendingAction],
+    appendSynced: Bool = false
   ) {
     self.id = id
     self.kind = kind
@@ -570,6 +582,7 @@ public struct PendingActionGroup: Identifiable, Equatable, Sendable {
     self.isSynced = isSynced
     self.lastError = lastError
     self.actions = actions
+    self.appendSynced = appendSynced
   }
 }
 

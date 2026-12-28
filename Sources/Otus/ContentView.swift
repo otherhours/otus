@@ -39,6 +39,23 @@ struct ContentView: View {
         VStack(spacing: 0) {
           topChromeBar
 
+          if let dbWarning = state.databaseFallbackWarning {
+            HStack(spacing: 8) {
+              Image(systemName: "exclamationmark.triangle.fill")
+                .font(.system(size: 12.5))
+                .foregroundStyle(OtusPalette.rustText)
+              Text(dbWarning)
+                .font(OtusType.metaStrong)
+                .foregroundStyle(OtusPalette.rustText)
+                .lineLimit(2)
+              Spacer()
+            }
+            .padding(.horizontal, 22)
+            .padding(.vertical, 9)
+            .background(OtusPalette.rustSoft)
+            .overlay(alignment: .bottom) { OtusRule(opacity: 0.6) }
+          }
+
           Group {
             if state.vaultSource == nil && !state.isSyncingIndex {
               CapacitiesOnboardingView(state: state)
@@ -73,7 +90,7 @@ struct ContentView: View {
         }
         .background(OtusCanvas())
 
-        if let prog = state.syncProgress, state.vaultSource != nil {
+        if let prog = state.activeProgress, state.vaultSource != nil {
           syncProgressPill(prog)
             .padding(.bottom, state.statusMessage == nil ? 22 : 68)
             .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
@@ -404,8 +421,8 @@ struct ContentView: View {
         .foregroundStyle(.primary)
       if let label = state.toastActionLabel, let action = state.toastAction {
         Button(label) {
-          action()
           state.dismissToast()
+          action()
         }
         .buttonStyle(.plain)
         .font(OtusType.control)
@@ -465,7 +482,9 @@ private struct CapacitiesOnboardingView: View {
               .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(OtusPalette.canvasBase))
               .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(OtusPalette.hairline, lineWidth: 0.75))
               .onSubmit {
-                if !tokenInput.isEmpty { state.connectWithToken(tokenInput) }
+                if !tokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                  state.connectWithToken(tokenInput)
+                }
               }
 
             OtusActionPill(
@@ -554,6 +573,11 @@ struct ConnectCapacitiesSheet: View {
           .padding(.vertical, 9)
           .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(OtusPalette.elevatedSurface))
           .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(OtusPalette.hairline, lineWidth: 0.75))
+          .onSubmit {
+            if !tokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+              state.connectWithToken(tokenInput)
+            }
+          }
       }
 
       HStack(spacing: 10) {
@@ -564,7 +588,6 @@ struct ConnectCapacitiesSheet: View {
           disabled: tokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         ) {
           state.connectWithToken(tokenInput)
-          dismiss()
         }
 
         Spacer()
