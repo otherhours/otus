@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 @main
@@ -58,10 +59,15 @@ struct OtusApp: App {
 
       CommandGroup(replacing: .undoRedo) {
         Button(appState.undoTitle) {
+          if let textView = NSApp.keyWindow?.firstResponder as? NSTextView {
+            if let um = textView.undoManager, um.canUndo {
+              um.undo()
+            }
+            return
+          }
           appState.undoLastAction()
         }
         .keyboardShortcut("z", modifiers: [.command])
-        .disabled(!appState.canUndo)
       }
 
       CommandMenu("Navigate") {

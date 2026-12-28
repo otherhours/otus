@@ -154,7 +154,7 @@ final class OtusCoreTests: XCTestCase {
 
   // MARK: - Pruning Queue Ranking, Filters & Merge Composition
 
-  func testPruningQueueRanksDuplicatesFirstAndExcludesDailyNotesFromAll() throws {
+  func testPruningQueueRanksDuplicatesFirstAndIncludesDailyNotesInAll() throws {
     let today = CalendarDay(year: 2026, month: 12, day: 26)!
     let sample = SampleVault.make(today: today)
 
@@ -168,7 +168,7 @@ final class OtusCoreTests: XCTestCase {
     XCTAssertFalse(allQueue.isEmpty)
     XCTAssertEqual(allQueue.first?.flag, .duplicate)
     XCTAssertNotNil(allQueue.first?.duplicatePartnerId)
-    XCTAssertFalse(allQueue.contains { $0.note.isDailyNote })
+    XCTAssertTrue(allQueue.contains { $0.note.isDailyNote })
 
     let dailyQueue = PruningEngine.buildQueue(
       notes: sample.notes,
@@ -186,9 +186,10 @@ final class OtusCoreTests: XCTestCase {
       decisions: [:],
       today: today
     )
+    XCTAssertEqual(counts[.all], allQueue.count)
     XCTAssertEqual(counts[.duplicates], 2)
     XCTAssertEqual(counts[.weblinks], 2)
-    XCTAssertEqual(counts[.dailyNotes], 1)
+    XCTAssertEqual(counts[.dailyNotes], dailyQueue.count)
 
     // Keeping a note removes it from Queue and filter counts
     let keepNote = allQueue[0].note

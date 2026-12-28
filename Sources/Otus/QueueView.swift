@@ -15,10 +15,13 @@ struct QueueView: View {
   @State private var mergeDraftAutoText: String = ""
   @State private var mergeDraftSourceId: String? = nil
   @State private var mergeTextEditedByUser: Bool = false
+  @State private var cachedMergeTargets: [RelatedSuggestion] = []
+  @State private var mergeSearchTask: Task<Void, Never>? = nil
   @State private var mergeWinnerId: String? = nil
   @State private var expandedCardIds: Set<String> = []
   @State private var showMergeTextEditor: Bool = false
   @State private var showTrashPicker: Bool = false
+  @AppStorage("otus.hideBackupBodyHint") private var hideBackupBodyHint: Bool = false
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
   private var isEditingAnyPanel: Bool {
@@ -81,11 +84,23 @@ struct QueueView: View {
       mergeDraftAutoText = composed
       mergeMarkdownDraft = composed
     }
+    .onChange(of: mergeSearch) { _, newQuery in
+      guard activePanel == .merge, let candidate = state.currentCandidate else { return }
+      let sourceLive = state.notesById[candidate.note.id] ?? candidate.note
+      scheduleMergeTargetRefresh(
+        for: sourceLive,
+        duplicatePartnerId: candidate.duplicatePartnerId,
+        query: newQuery,
+        immediate: false
+      )
+    }
     .onAppear {
       state.setEditingQueueDraft(isEditingAnyPanel)
       state.hydrateUpcomingCandidates()
     }
     .onDisappear {
+      mergeSearchTask?.cancel()
+      mergeSearchTask = nil
       state.setEditingQueueDraft(false)
     }
   }
@@ -205,7 +220,8 @@ struct QueueView: View {
           }
 
           // Backup-body hint if space is mostly unhydrated
-          if state.vaultSource?.kind == .capacitiesAPI
+          if !hideBackupBodyHint
+              && state.vaultSource?.kind == .capacitiesAPI
               && state.hydratedBodyCount < max(10, state.notes.count / 4)
               && (!source.hasLoadedBody || !partner.hasLoadedBody) {
             backupBodyHintBanner
@@ -932,6 +948,18 @@ struct QueueView: View {
       OtusActionPill(title: "Load Backup…") {
         state.presentSeedFromBackupPicker()
       }
+      Button {
+        hideBackupBodyHint = true
+      } label: {
+        Image(systemName: "xmark")
+          .font(.system(size: 11, weight: .semibold))
+          .foregroundStyle(OtusPalette.mutedText)
+          .frame(width: 22, height: 22)
+          .background(Circle().fill(OtusPalette.elevatedSurface.opacity(0.75)))
+      }
+      .buttonStyle(.plain)
+      .accessibilityLabel("Dismiss backup hint")
+      .help("Hide this hint")
     }
     .padding(12)
     .background(RoundedRectangle(cornerRadius: 11, style: .continuous).fill(OtusPalette.indigoSoft))
@@ -977,6 +1005,7 @@ struct QueueView: View {
                 .font(OtusType.metaStrong)
                 .foregroundStyle(OtusPalette.mutedText)
                 .lineLimit(1)
+                .help(candidate.reason)
 
               if note.hasLoadedBody && !note.isWeblink {
                 Text("·")
@@ -1003,7 +1032,11 @@ struct QueueView: View {
           }
 
           // Backup-body hint if user hasn't loaded note text yet
-          if state.vaultSource?.kind == .capacitiesAPI && state.hydratedBodyCount < max(10, state.notes.count / 4) && !note.hasLoadedBody && !isHydrating {
+          if !hideBackupBodyHint
+              && state.vaultSource?.kind == .capacitiesAPI
+              && state.hydratedBodyCount < max(10, state.notes.count / 4)
+              && !note.hasLoadedBody
+              && !isHydrating {
             backupBodyHintBanner
           }
 
@@ -1092,6 +1125,15 @@ struct QueueView: View {
                   .padding(.vertical, 3)
                   .background(Capsule().fill(OtusPalette.subtleFill))
               }
+              if note.tags.count > 6 {
+                Text("+\(note.tags.count - 6) more")
+                  .font(OtusType.metaStrong)
+                  .foregroundStyle(OtusPalette.mutedText)
+                  .padding(.horizontal, 8)
+                  .padding(.vertical, 3)
+                  .background(Capsule().fill(OtusPalette.subtleFill))
+                  .help(note.tags.dropFirst(6).map { "#\($0)" }.joined(separator: " "))
+              }
             }
             .padding(.top, 4)
           }
@@ -1169,6 +1211,10 @@ struct QueueView: View {
       icon = "calendar"
       fg = OtusPalette.mutedText
       bg = OtusPalette.subtleFill
+    case .oldDaily:
+      icon = "calendar.badge.clock"
+      fg = OtusPalette.ochreText
+      bg = OtusPalette.ochreSoft
     case .review:
       icon = "doc.text"
       fg = OtusPalette.mutedText
@@ -1236,14 +1282,7 @@ struct QueueView: View {
       let sourceLive = state.notesById[note.id] ?? note
       let isHydratingSource = state.hydratingNoteIds.contains(sourceLive.id)
       let needsHydration = !sourceLive.hasLoadedBody
-      let targets = PruningEngine.suggestedMergeTargets(
-        for: sourceLive,
-        duplicatePartnerId: candidate.duplicatePartnerId,
-        in: state.notes,
-        decisions: state.decisions,
-        searchQuery: mergeSearch,
-        limit: 8
-      ).filter { t in
+      let targets = cachedMergeTargets.filter { t in
         guard let targetNote = state.notesById[t.noteId] else { return false }
         return state.mergeBlockReason(source: sourceLive, target: targetNote) == nil
       }
@@ -1604,11 +1643,60 @@ struct QueueView: View {
     }
   }
 
+  private func scheduleMergeTargetRefresh(
+    for source: VaultNote,
+    duplicatePartnerId: String?,
+    query: String,
+    immediate: Bool
+  ) {
+    mergeSearchTask?.cancel()
+    let snapshotNotes = state.notes
+    let snapshotDecisions = state.decisions
+    let snapshotSource = source
+    let partnerId = duplicatePartnerId
+
+    if immediate {
+      let computed = PruningEngine.suggestedMergeTargets(
+        for: snapshotSource,
+        duplicatePartnerId: partnerId,
+        in: snapshotNotes,
+        decisions: snapshotDecisions,
+        searchQuery: query,
+        limit: 8
+      )
+      cachedMergeTargets = computed
+      return
+    }
+
+    mergeSearchTask = Task {
+      try? await Task.sleep(for: .milliseconds(180))
+      guard !Task.isCancelled else { return }
+      let computed = await Task.detached(priority: .userInitiated) {
+        PruningEngine.suggestedMergeTargets(
+          for: snapshotSource,
+          duplicatePartnerId: partnerId,
+          in: snapshotNotes,
+          decisions: snapshotDecisions,
+          searchQuery: query,
+          limit: 8
+        )
+      }.value
+      guard !Task.isCancelled else { return }
+      cachedMergeTargets = computed
+    }
+  }
+
   private func openMerge(for candidate: QueueCandidate, note: VaultNote, preselectedTarget: VaultNote? = nil) {
     let sourceLive = state.notesById[note.id] ?? note
     activePanel = .merge
     mergeSearch = ""
     prepareMergeDraft(for: sourceLive)
+    scheduleMergeTargetRefresh(
+      for: sourceLive,
+      duplicatePartnerId: candidate.duplicatePartnerId,
+      query: "",
+      immediate: true
+    )
 
     if let preselectedTarget,
        state.mergeBlockReason(source: sourceLive, target: preselectedTarget) == nil {
@@ -1618,13 +1706,7 @@ struct QueueView: View {
               state.mergeBlockReason(source: sourceLive, target: dupNote) == nil {
       selectedTargetId = dupId
     } else {
-      let first = PruningEngine.suggestedMergeTargets(
-        for: sourceLive,
-        duplicatePartnerId: candidate.duplicatePartnerId,
-        in: state.notes,
-        decisions: state.decisions,
-        limit: 8
-      ).first { t in
+      let first = cachedMergeTargets.first { t in
         guard let targetNote = state.notesById[t.noteId] else { return false }
         return state.mergeBlockReason(source: sourceLive, target: targetNote) == nil
       }
@@ -1633,6 +1715,9 @@ struct QueueView: View {
   }
 
   private func resetPanels() {
+    mergeSearchTask?.cancel()
+    mergeSearchTask = nil
+    cachedMergeTargets = []
     activePanel = .none
     reworkNoteText = ""
     mergeSearch = ""

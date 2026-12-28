@@ -319,32 +319,55 @@ public enum VaultLoader {
 
   // MARK: - Duplicate Detection & Local NaturalLanguage Similarity
 
+  private static let embeddingLock = NSLock()
+  private static var cachedSentenceEmbedding: NLEmbedding? = nil
+  private static var didLoadSentenceEmbedding = false
+
+  private static func englishSentenceEmbedding() -> NLEmbedding? {
+    embeddingLock.lock()
+    defer { embeddingLock.unlock() }
+    if !didLoadSentenceEmbedding {
+      didLoadSentenceEmbedding = true
+      cachedSentenceEmbedding = NLEmbedding.sentenceEmbedding(for: .english)
+    }
+    return cachedSentenceEmbedding
+  }
+
   public static func detectLikelyDuplicates(in notes: [VaultNote], limit: Int = 100) -> [DuplicatePair] {
-    let eligible = notes.filter { !$0.isDailyNote && $0.title.count >= 3 }
+    let eligible = notes.filter {
+      !$0.isDailyNote
+        && !PruningEngine.ignoredTypes.contains($0.objectType)
+        && !$0.isCompletedTask
+    }
     var pairs: [DuplicatePair] = []
     var seenPairs = Set<String>()
 
     func appendPair(_ a: VaultNote, _ b: VaultNote, similarity: Double, reason: String) {
-      let key = a.id < b.id ? "\(a.id)|\(b.id)" : "\(b.id)|\(a.id)"
+      let lo = a.id <= b.id ? a : b
+      let hi = a.id <= b.id ? b : a
+      let key = "\(lo.id)|\(hi.id)"
       guard seenPairs.insert(key).inserted else { return }
       pairs.append(DuplicatePair(
-        firstId: a.id,
-        secondId: b.id,
-        firstTitle: a.title,
-        secondTitle: b.title,
+        firstId: lo.id,
+        secondId: hi.id,
+        firstTitle: lo.title,
+        secondTitle: hi.title,
         similarity: similarity,
         reason: reason
       ))
     }
 
     // 1. Exact matching bookmark URLs (ignoring scheme, www., trailing slash, fragments, and tracking params)
+    // Runs on all eligible notes including short titles (< 3 chars).
     var byNormURL: [String: [VaultNote]] = [:]
     for note in eligible {
       guard let rawURL = note.externalURL,
             let normURL = normalizeURLForMatching(rawURL) else { continue }
       byNormURL[normURL, default: []].append(note)
     }
-    for (_, group) in byNormURL where group.count >= 2 {
+    for key in byNormURL.keys.sorted() {
+      guard let rawGroup = byNormURL[key], rawGroup.count >= 2 else { continue }
+      let group = rawGroup.sorted { $0.id < $1.id }
       for i in 0..<group.count {
         for j in (i + 1)..<group.count {
           appendPair(group[i], group[j], similarity: 1.0, reason: "Same link URL")
@@ -352,14 +375,16 @@ public enum VaultLoader {
       }
     }
 
-    // 2. Exact normalized title match
+    // 2. Exact normalized title match (title length >= 3)
     var byNormTitle: [String: [VaultNote]] = [:]
-    for note in eligible {
+    for note in eligible where note.title.count >= 3 {
       let norm = normalizeForMatching(note.title)
       guard norm.count >= 4 else { continue }
       byNormTitle[norm, default: []].append(note)
     }
-    for (_, group) in byNormTitle where group.count >= 2 {
+    for key in byNormTitle.keys.sorted() {
+      guard let rawGroup = byNormTitle[key], rawGroup.count >= 2 else { continue }
+      let group = rawGroup.sorted { $0.id < $1.id }
       for i in 0..<group.count {
         for j in (i + 1)..<group.count {
           let a = group[i], b = group[j]
@@ -371,7 +396,7 @@ public enum VaultLoader {
     // 3. Stemmed title token overlap (catches "tool" vs "tooling", plurals, verb forms)
     var titleTokenSets: [String: Set<String>] = [:]
     var titleInverted: [String: [Int]] = [:]
-    for (idx, note) in eligible.enumerated() {
+    for (idx, note) in eligible.enumerated() where note.title.count >= 3 {
       let tokens = stemmedTokens(from: note.title)
       guard tokens.count >= 2 else { continue }
       titleTokenSets[note.id] = tokens
@@ -388,7 +413,7 @@ public enum VaultLoader {
       }
     }
 
-    for encoded in titleCandidates {
+    for encoded in titleCandidates.sorted() {
       let a = eligible[Int(encoded >> 32)]
       let b = eligible[Int(encoded & 0xFFFFFFFF)]
       guard let ta = titleTokenSets[a.id], let tb = titleTokenSets[b.id] else { continue }
@@ -434,7 +459,8 @@ public enum VaultLoader {
         }
       }
 
-      for (encoded, rareHits) in sharedCounts where rareHits >= 6 {
+      for encoded in sharedCounts.keys.sorted() {
+        guard let rareHits = sharedCounts[encoded], rareHits >= 6 else { continue }
         let a = eligible[Int(encoded >> 32)]
         let b = eligible[Int(encoded & 0xFFFFFFFF)]
         let key = a.id < b.id ? "\(a.id)|\(b.id)" : "\(b.id)|\(a.id)"
@@ -457,7 +483,21 @@ public enum VaultLoader {
       }
     }
 
-    pairs.sort { $0.similarity > $1.similarity }
+    pairs.sort { lhs, rhs in
+      let lScore = (lhs.similarity * 1000.0).rounded()
+      let rScore = (rhs.similarity * 1000.0).rounded()
+      if lScore != rScore {
+        return lScore > rScore
+      }
+      let titleOrder = lhs.firstTitle.localizedCaseInsensitiveCompare(rhs.firstTitle)
+      if titleOrder != .orderedSame {
+        return titleOrder == .orderedAscending
+      }
+      if lhs.firstId != rhs.firstId {
+        return lhs.firstId < rhs.firstId
+      }
+      return lhs.secondId < rhs.secondId
+    }
     return Array(pairs.prefix(limit))
   }
 
@@ -477,7 +517,7 @@ public enum VaultLoader {
       .joined(separator: " ")
     let targetTokens = meaningfulTokens(from: targetSeedText)
 
-    let sentenceEmbedding = NLEmbedding.sentenceEmbedding(for: .english)
+    let sentenceEmbedding = englishSentenceEmbedding()
     let targetAnchor = [target.title, queryBoost].filter { !$0.isEmpty }.joined(separator: ". ")
 
     var scored: [RelatedSuggestion] = []
@@ -585,7 +625,7 @@ public enum VaultLoader {
   }
 
   private static let trackingQueryParams: Set<String> = [
-    "fbclid", "gclid", "igshid", "mc_cid", "mc_eid", "ref", "ref_src", "s", "si", "source",
+    "fbclid", "gclid", "igshid", "mc_cid", "mc_eid", "ref", "ref_src", "si",
   ]
 
   public static func normalizeURLForMatching(_ raw: String) -> String? {
@@ -599,7 +639,16 @@ public enum VaultLoader {
       host = String(host.dropFirst(4))
     }
 
-    var path = components.path.lowercased()
+    let defaultPort = (scheme == "http") ? 80 : 443
+    let hostWithPort: String
+    if let port = components.port, port != defaultPort {
+      hostWithPort = "\(host):\(port)"
+    } else {
+      hostWithPort = host
+    }
+
+    // Preserve URL path case per RFC 3986
+    var path = components.path
     while path.count > 1 && path.hasSuffix("/") {
       path.removeLast()
     }
@@ -614,7 +663,7 @@ public enum VaultLoader {
       .sorted { $0.name.lowercased() < $1.name.lowercased() }
 
     if keptItems.isEmpty {
-      return "\(host)\(path)"
+      return "\(hostWithPort)\(path)"
     }
     let query = keptItems
       .map { item in
@@ -623,7 +672,7 @@ public enum VaultLoader {
         return val.isEmpty ? key : "\(key)=\(val)"
       }
       .joined(separator: "&")
-    return "\(host)\(path)?\(query)"
+    return "\(hostWithPort)\(path)?\(query)"
   }
 
   private static let stopWords: Set<String> = [
@@ -653,25 +702,27 @@ public enum VaultLoader {
     Set(meaningfulTokens(from: text).map(stemToken))
   }
 
+  private static let invariantPlurals: Set<String> = [
+    "series", "species",
+  ]
+
+  private static let iePluralExceptions: Set<String> = [
+    "movies", "cookies", "zombies", "brownies", "goalies", "calories", "selfies",
+  ]
+
   private static func stemToken(_ token: String) -> String {
     guard token.count >= 4 else { return token }
+    if invariantPlurals.contains(token) { return token }
+    if iePluralExceptions.contains(token) { return String(token.dropLast()) }
 
     if token.hasSuffix("ies"), token.count >= 5 {
       return String(token.dropLast(3)) + "y"
     }
     if token.hasSuffix("ing"), token.count >= 6 {
-      var stem = String(token.dropLast(3))
-      if stem.count >= 4, let last = stem.last, stem.dropLast().last == last {
-        stem.removeLast()
-      }
-      return stem
+      return stripDoubledFinalConsonant(String(token.dropLast(3)))
     }
     if token.hasSuffix("ed"), token.count >= 5 {
-      var stem = String(token.dropLast(2))
-      if stem.count >= 4, let last = stem.last, stem.dropLast().last == last {
-        stem.removeLast()
-      }
-      return stem
+      return stripDoubledFinalConsonant(String(token.dropLast(2)))
     }
     if token.hasSuffix("es"), token.count >= 5 {
       let base = String(token.dropLast(2))
@@ -683,5 +734,15 @@ public enum VaultLoader {
       return String(token.dropLast())
     }
     return token
+  }
+
+  private static func stripDoubledFinalConsonant(_ stem: String) -> String {
+    guard stem.count >= 4,
+          let last = stem.last,
+          stem.dropLast().last == last,
+          !"slzf".contains(last) else {
+      return stem
+    }
+    return String(stem.dropLast())
   }
 }

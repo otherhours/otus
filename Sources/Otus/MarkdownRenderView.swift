@@ -1,13 +1,42 @@
+import Foundation
 import SwiftUI
 import OtusCore
+
+private final class CachedMarkdownBlocks: NSObject {
+  let blocks: [MarkdownBlock]
+  init(_ blocks: [MarkdownBlock]) {
+    self.blocks = blocks
+  }
+}
 
 /// Serene bookish Markdown renderer for reading notes comfortably inside the Daily Deck and Workbench.
 struct MarkdownRenderView: View {
   let markdown: String
   var emptyPlaceholder: String = "This note has no body text yet."
 
+  private static let blockCache: NSCache<NSString, CachedMarkdownBlocks> = {
+    let cache = NSCache<NSString, CachedMarkdownBlocks>()
+    cache.countLimit = 64
+    return cache
+  }()
+
+  private static let wikilinkRegex = try? NSRegularExpression(
+    pattern: #"\[\[([^\]|]+)(?:\|([^\]]+))?\]\]"#
+  )
+
+  private static let orderedListRegex = try? NSRegularExpression(
+    pattern: #"^(\d+[.)])\s+(.*)$"#,
+    options: [.dotMatchesLineSeparators]
+  )
+
   private var blocks: [MarkdownBlock] {
-    MarkdownParser.parseBlocks(markdown)
+    let key = markdown as NSString
+    if let cached = Self.blockCache.object(forKey: key) {
+      return cached.blocks
+    }
+    let parsed = MarkdownParser.parseBlocks(markdown)
+    Self.blockCache.setObject(CachedMarkdownBlocks(parsed), forKey: key)
+    return parsed
   }
 
   var body: some View {
@@ -44,16 +73,23 @@ struct MarkdownRenderView: View {
         .foregroundStyle(.primary.opacity(0.93))
 
     case .bullet(_, let text, let indent):
+      let ordered = splitOrderedPrefix(text)
       HStack(alignment: .firstTextBaseline, spacing: 9) {
-        Text("•")
-          .font(.system(size: 14, weight: .bold))
-          .foregroundStyle(OtusPalette.mossText)
-        inlineText(text)
+        if let marker = ordered?.marker {
+          Text(marker)
+            .font(.system(size: 14, weight: .semibold).monospacedDigit())
+            .foregroundStyle(OtusPalette.mossText)
+        } else {
+          Text("•")
+            .font(.system(size: 14, weight: .bold))
+            .foregroundStyle(OtusPalette.mossText)
+        }
+        inlineText(ordered?.body ?? text)
           .font(OtusType.readingBody)
           .lineSpacing(5)
           .foregroundStyle(.primary.opacity(0.92))
       }
-      .padding(.leading, CGFloat(indent) * 16 + 4)
+      .padding(.leading, CGFloat(min(indent, 6)) * 16 + 4)
 
     case .task(_, let text, let isDone):
       HStack(alignment: .firstTextBaseline, spacing: 9) {
@@ -98,7 +134,7 @@ struct MarkdownRenderView: View {
             .font(OtusType.mono)
             .foregroundStyle(OtusPalette.mutedText)
         }
-        ScrollView(.horizontal, showsIndicators: false) {
+        ScrollView(.horizontal, showsIndicators: true) {
           Text(content)
             .font(OtusType.mono)
             .foregroundStyle(.primary.opacity(0.92))
@@ -131,12 +167,38 @@ struct MarkdownRenderView: View {
     }
   }
 
+  private func splitOrderedPrefix(_ text: String) -> (marker: String, body: String)? {
+    guard let regex = Self.orderedListRegex else { return nil }
+    let ns = text as NSString
+    let full = NSRange(location: 0, length: ns.length)
+    guard let match = regex.firstMatch(in: text, range: full),
+          match.numberOfRanges >= 3 else {
+      return nil
+    }
+    let marker = ns.substring(with: match.range(at: 1))
+    let body = ns.substring(with: match.range(at: 2))
+    return (marker, body)
+  }
+
+  private func replaceWikilinks(_ raw: String) -> String {
+    guard let regex = Self.wikilinkRegex else { return raw }
+    let ns = raw as NSString
+    let matches = regex.matches(in: raw, range: NSRange(location: 0, length: ns.length))
+    guard !matches.isEmpty else { return raw }
+
+    let result = NSMutableString(string: raw)
+    for match in matches.reversed() {
+      let aliasRange = match.range(at: 2)
+      let hasAlias = aliasRange.location != NSNotFound && aliasRange.length > 0
+      let displayRange = hasAlias ? aliasRange : match.range(at: 1)
+      let display = ns.substring(with: displayRange)
+      result.replaceCharacters(in: match.range, with: "**\(display)**")
+    }
+    return result as String
+  }
+
   private func inlineText(_ raw: String) -> Text {
-    let cleaned = raw.replacingOccurrences(
-      of: #"\[\[([^\]|]+)(?:\|([^\]]+))?\]\]"#,
-      with: "**$1**",
-      options: .regularExpression
-    )
+    let cleaned = replaceWikilinks(raw)
     if let attr = try? AttributedString(
       markdown: cleaned,
       options: AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)

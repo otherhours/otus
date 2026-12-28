@@ -744,6 +744,64 @@ public final class SQLiteStore {
     return notes
   }
 
+  public func loadCachedNoteSummaries() throws -> [NoteSummary] {
+    lock.lock()
+    defer { lock.unlock() }
+    let sql = """
+    SELECT id, structure_id, object_type, title, created_day, updated_day,
+           tags_json, collections_json, external_url, domain, reviewed,
+           task_status, body_hydrated, links_hydrated, outbound_links_json,
+           inbound_links_json, word_count, excerpt
+    FROM capacities_objects
+    WHERE is_deleted = 0
+    ORDER BY COALESCE(updated_day, created_day, '1970-01-01') ASC, title COLLATE NOCASE ASC;
+    """
+    let decoder = JSONDecoder()
+    var summaries: [NoteSummary] = []
+    try queryEach(sql) { stmt in
+      let id = self.textCol(stmt, 0) ?? ""
+      let structureId = self.textCol(stmt, 1)
+      let objectType = self.textCol(stmt, 2) ?? "Page"
+      let title = self.textCol(stmt, 3) ?? "Untitled"
+      let createdDay = self.textCol(stmt, 4).flatMap(CalendarDay.init(isoString:))
+      let updatedDay = self.textCol(stmt, 5).flatMap(CalendarDay.init(isoString:))
+      let tags = self.decodeStringArray(self.textCol(stmt, 6), decoder: decoder)
+      let collections = self.decodeStringArray(self.textCol(stmt, 7), decoder: decoder)
+      let extURL = self.textCol(stmt, 8)
+      let domain = self.textCol(stmt, 9)
+      let reviewed: Bool? = sqlite3_column_type(stmt, 10) == SQLITE_NULL ? nil : (sqlite3_column_int(stmt, 10) != 0)
+      let taskStatus = self.textCol(stmt, 11)
+      let hasLoadedBody = sqlite3_column_int(stmt, 12) != 0
+      let hasLoadedLinks = sqlite3_column_int(stmt, 13) != 0
+      let outbound = self.decodeStringArray(self.textCol(stmt, 14), decoder: decoder)
+      let inbound = self.decodeStringArray(self.textCol(stmt, 15), decoder: decoder)
+      let wordCount = Int(sqlite3_column_int(stmt, 16))
+      let excerpt = self.textCol(stmt, 17) ?? ""
+
+      summaries.append(NoteSummary(
+        id: id,
+        objectType: objectType,
+        title: title,
+        createdDay: createdDay,
+        updatedDay: updatedDay,
+        externalURL: extURL,
+        domain: domain,
+        reviewed: reviewed,
+        taskStatus: taskStatus,
+        hasLoadedBody: hasLoadedBody,
+        hasLoadedLinks: hasLoadedLinks,
+        wordCount: wordCount,
+        excerpt: excerpt,
+        inboundLinkCount: inbound.count,
+        outboundLinkCount: outbound.count,
+        tags: tags,
+        collections: collections,
+        structureId: structureId
+      ))
+    }
+    return summaries
+  }
+
   private func decodeCachedNoteRow(_ stmt: OpaquePointer, decoder: JSONDecoder) -> VaultNote {
     let id = textCol(stmt, 0) ?? ""
     let structureId = textCol(stmt, 1)
@@ -871,6 +929,19 @@ public final class SQLiteStore {
     }
   }
 
+  public func clearSyncedPendingActions(forSpaceId spaceId: String? = nil) throws {
+    try inTransaction {
+      if let spaceId, !spaceId.isEmpty {
+        try execute(
+          "DELETE FROM pending_actions WHERE status = 'synced' AND (space_id = ? OR space_id IS NULL);",
+          bindings: [.text(spaceId)]
+        )
+      } else {
+        try exec("DELETE FROM pending_actions WHERE status = 'synced';")
+      }
+    }
+  }
+
   public func clearDecisionsAndPending(forSpaceId spaceId: String?) throws {
     try inTransaction {
       if let spaceId {
@@ -898,14 +969,14 @@ public final class SQLiteStore {
     let bindings: [Binding]
     if let spaceId {
       sql = """
-      SELECT note_id, note_title, note_object_type, status, detail, target_note_id, decided_day, space_id
+      SELECT note_id, note_title, note_object_type, status, detail, target_note_id, decided_day, space_id, updated_at
       FROM note_decisions
       WHERE space_id = ? OR space_id IS NULL;
       """
       bindings = [.text(spaceId)]
     } else {
       sql = """
-      SELECT note_id, note_title, note_object_type, status, detail, target_note_id, decided_day, space_id
+      SELECT note_id, note_title, note_object_type, status, detail, target_note_id, decided_day, space_id, updated_at
       FROM note_decisions;
       """
       bindings = []
@@ -922,7 +993,8 @@ public final class SQLiteStore {
         detail: textCol(stmt, 4) ?? "",
         targetNoteId: textCol(stmt, 5),
         decidedDay: textCol(stmt, 6).flatMap(CalendarDay.init(isoString:)) ?? .today(),
-        spaceId: textCol(stmt, 7)
+        spaceId: textCol(stmt, 7),
+        updatedAtISO: textCol(stmt, 8)
       )
     }
     return map

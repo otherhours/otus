@@ -55,7 +55,7 @@ public enum MergeCompositionError: Error, LocalizedError, Equatable, Sendable {
 /// Builds a ranked, plain-English queue of notes that are potentially useless, outdated,
 /// redundant, or worth folding into another note — plus safe merge text composition.
 public enum PruningEngine {
-  private static let ignoredTypes: Set<String> = [
+  static let ignoredTypes: Set<String> = [
     "Image", "Images", "MediaImage",
     "File", "PDF", "Audio", "Video",
     "Purchase", "Purchases",
@@ -74,34 +74,34 @@ public enum PruningEngine {
     filter: QueueFilter = .all,
     today: CalendarDay = .today()
   ) -> [QueueCandidate] {
-    var bestDuplicateByNote: [String: DuplicatePair] = [:]
-    for pair in duplicates {
-      if bestDuplicateByNote[pair.firstId] == nil || pair.similarity > bestDuplicateByNote[pair.firstId]!.similarity {
-        bestDuplicateByNote[pair.firstId] = pair
-      }
-      if bestDuplicateByNote[pair.secondId] == nil || pair.similarity > bestDuplicateByNote[pair.secondId]!.similarity {
-        bestDuplicateByNote[pair.secondId] = pair
-      }
-    }
+    let eligibleNotes = notes.filter { isEligible($0, decisions: decisions, skippedIds: skippedIds) }
+    let eligibleIds = Set(eligibleNotes.map(\.id))
+    let bestDuplicateByNote = activeBestDuplicates(duplicates: duplicates, eligibleIds: eligibleIds)
 
     var candidates: [QueueCandidate] = []
-    for note in notes {
-      if decisions[note.id] != nil { continue }
-      if skippedIds.contains(note.id) { continue }
-      if ignoredTypes.contains(note.objectType) { continue }
-      if note.isCompletedTask { continue }
-
+    candidates.reserveCapacity(eligibleNotes.count)
+    for note in eligibleNotes {
       let candidate = classify(note: note, dupPair: bestDuplicateByNote[note.id], today: today)
       if matches(candidate: candidate, filter: filter, today: today) {
         candidates.append(candidate)
       }
     }
 
+    // Strict weak ordering: quantized score bucket -> case-insensitive title -> exact title -> id
     candidates.sort { lhs, rhs in
-      if abs(lhs.priorityScore - rhs.priorityScore) > 0.01 {
-        return lhs.priorityScore > rhs.priorityScore
+      let lBucket = (lhs.priorityScore * 100.0).rounded()
+      let rBucket = (rhs.priorityScore * 100.0).rounded()
+      if lBucket != rBucket {
+        return lBucket > rBucket
       }
-      return lhs.note.title.localizedCaseInsensitiveCompare(rhs.note.title) == .orderedAscending
+      let titleOrder = lhs.note.title.localizedCaseInsensitiveCompare(rhs.note.title)
+      if titleOrder != .orderedSame {
+        return titleOrder == .orderedAscending
+      }
+      if lhs.note.title != rhs.note.title {
+        return lhs.note.title < rhs.note.title
+      }
+      return lhs.note.id < rhs.note.id
     }
 
     return candidates
@@ -117,42 +117,63 @@ public enum PruningEngine {
     var counts: [QueueFilter: Int] = [:]
     for f in QueueFilter.allCases { counts[f] = 0 }
 
-    var dupIds = Set<String>()
-    for p in duplicates {
-      dupIds.insert(p.firstId)
-      dupIds.insert(p.secondId)
-    }
+    let eligibleNotes = notes.filter { isEligible($0, decisions: decisions, skippedIds: skippedIds) }
+    let eligibleIds = Set(eligibleNotes.map(\.id))
+    let bestDuplicateByNote = activeBestDuplicates(duplicates: duplicates, eligibleIds: eligibleIds)
 
-    for note in notes {
-      if decisions[note.id] != nil { continue }
-      if skippedIds.contains(note.id) { continue }
-      if ignoredTypes.contains(note.objectType) { continue }
-      if note.isCompletedTask { continue }
-
-      let hasDup = dupIds.contains(note.id)
-      let age = note.ageDays(on: today)
-
-      if !note.isDailyNote {
-        counts[.all, default: 0] += 1
-      }
-      if hasDup {
-        counts[.duplicates, default: 0] += 1
-      }
-      if !note.isDailyNote && !note.isWeblink && age >= 365 {
-        counts[.oldPages, default: 0] += 1
-      }
-      if note.isWeblink {
-        counts[.weblinks, default: 0] += 1
-      }
-      if note.isShortNote {
-        counts[.shortNotes, default: 0] += 1
-      }
-      if note.isDailyNote && (note.reviewed == false || age >= 365) {
-        counts[.dailyNotes, default: 0] += 1
+    for note in eligibleNotes {
+      let candidate = classify(note: note, dupPair: bestDuplicateByNote[note.id], today: today)
+      for filter in QueueFilter.allCases {
+        if matches(candidate: candidate, filter: filter, today: today) {
+          counts[filter, default: 0] += 1
+        }
       }
     }
 
     return counts
+  }
+
+  private static func isEligible(
+    _ note: VaultNote,
+    decisions: [String: NoteDecision],
+    skippedIds: Set<String>
+  ) -> Bool {
+    guard decisions[note.id] == nil else { return false }
+    guard !skippedIds.contains(note.id) else { return false }
+    guard !ignoredTypes.contains(note.objectType) else { return false }
+    guard !note.isCompletedTask else { return false }
+    return true
+  }
+
+  private static func activeBestDuplicates(
+    duplicates: [DuplicatePair],
+    eligibleIds: Set<String>
+  ) -> [String: DuplicatePair] {
+    var bestByNote: [String: DuplicatePair] = [:]
+
+    func shouldReplace(existing: DuplicatePair?, with candidate: DuplicatePair) -> Bool {
+      guard let existing else { return true }
+      let candScore = (candidate.similarity * 1000.0).rounded()
+      let existScore = (existing.similarity * 1000.0).rounded()
+      if candScore != existScore {
+        return candScore > existScore
+      }
+      return candidate.id < existing.id
+    }
+
+    for pair in duplicates {
+      guard eligibleIds.contains(pair.firstId), eligibleIds.contains(pair.secondId) else {
+        continue
+      }
+      if shouldReplace(existing: bestByNote[pair.firstId], with: pair) {
+        bestByNote[pair.firstId] = pair
+      }
+      if shouldReplace(existing: bestByNote[pair.secondId], with: pair) {
+        bestByNote[pair.secondId] = pair
+      }
+    }
+
+    return bestByNote
   }
 
   /// Suggests target notes when merging `source` into another existing Capacities note.
@@ -468,16 +489,47 @@ public enum PruningEngine {
     dupPair: DuplicatePair?,
     today: CalendarDay
   ) -> QueueCandidate {
-    let age = note.ageDays(on: today)
-    let ageBonus = min(15.0, Double(age) / 90.0)
+    let knownAge = note.knownAgeDays(on: today)
+    let ageBonus = knownAge.map { min(15.0, Double($0) / 90.0) } ?? 0.0
+
+    var allFlags: [QueueFlag] = []
+    if dupPair != nil {
+      allFlags.append(.duplicate)
+    }
+    if note.isShortNote {
+      allFlags.append(.shortNote)
+    }
+    if note.isWeblink && (knownAge ?? -1) >= 90 {
+      allFlags.append(.oldBookmark)
+    }
+    if !note.isDailyNote && !note.isWeblink && (knownAge ?? -1) >= 365 && (!note.hasLoadedBody || note.isUnlinked) {
+      allFlags.append(.oldUnlinked)
+    }
+    if note.isDailyNote {
+      if note.reviewed == false {
+        allFlags.append(.unreviewedDaily)
+      } else if (knownAge ?? -1) >= 365 {
+        allFlags.append(.oldDaily)
+      }
+    }
+    if allFlags.isEmpty {
+      allFlags.append(.review)
+    }
 
     if let pair = dupPair {
       let partnerId = pair.firstId == note.id ? pair.secondId : pair.firstId
       let partnerTitle = pair.firstId == note.id ? pair.secondTitle : pair.firstTitle
       let pct = Int((pair.similarity * 100).rounded())
+      let lowerReason = pair.reason.lowercased()
       let reason: String
-      if pair.reason.lowercased().contains("same link url") {
+      if lowerReason.contains("same link url") {
         reason = "Same link URL as \"\(partnerTitle)\""
+      } else if lowerReason.hasPrefix("same title") {
+        reason = "Same title as \"\(partnerTitle)\""
+      } else if lowerReason.hasPrefix("similar title") {
+        reason = "\(pct)% title overlap with \"\(partnerTitle)\""
+      } else if lowerReason.hasPrefix("overlapping text") {
+        reason = "\(pct)% text overlap with \"\(partnerTitle)\""
       } else if pct >= 100 {
         reason = "Same title as \"\(partnerTitle)\""
       } else {
@@ -491,80 +543,111 @@ public enum PruningEngine {
         duplicatePartnerId: partnerId,
         duplicatePartnerTitle: partnerTitle,
         duplicateReason: pair.reason,
-        overlapPercent: pct
+        overlapPercent: pct,
+        flags: allFlags
       )
     }
 
-    if note.isShortNote {
-      let agePart = age >= 60 ? " · \(formatAge(age))" : ""
-      return QueueCandidate(
-        note: note,
-        flag: .shortNote,
-        reason: "Only \(note.wordCount) words\(agePart)",
-        priorityScore: 80.0 + ageBonus
-      )
+    // Score each active non-duplicate flag so primary flag matches the highest-priority reason.
+    // Short notes scale steeply with age so brand-new stubs (55) never outrank 5-year-old unlinked pages (75).
+    func score(for flag: QueueFlag) -> Double {
+      switch flag {
+      case .duplicate: return 100.0
+      case .oldBookmark: return 62.0 + ageBonus
+      case .oldUnlinked: return 60.0 + ageBonus
+      case .shortNote: return 55.0 + ageBonus * 2.0
+      case .unreviewedDaily: return 50.0 + ageBonus
+      case .oldDaily: return 42.0 + ageBonus
+      case .review: return 20.0 + ageBonus
+      }
     }
 
-    if note.isWeblink {
-      let host = note.domain ?? "saved link"
-      let agePart = age >= 30 ? " · \(formatAge(age))" : ""
-      return QueueCandidate(
-        note: note,
-        flag: .oldBookmark,
-        reason: "\(host)\(agePart)",
-        priorityScore: 72.0 + ageBonus
-      )
-    }
+    let orderedFlags = allFlags.sorted { score(for: $0) > score(for: $1) }
+    let primaryFlag = orderedFlags.first ?? .review
+    let primaryScore = score(for: primaryFlag)
+    let reason = reasonText(for: primaryFlag, note: note, knownAge: knownAge)
 
-    if note.isDailyNote {
-      let agePart = age >= 30 ? " · \(formatAge(age))" : ""
-      return QueueCandidate(
-        note: note,
-        flag: .unreviewedDaily,
-        reason: "Unreviewed daily note\(agePart)",
-        priorityScore: 50.0 + ageBonus
-      )
-    }
-
-    if age >= 365 && (!note.hasLoadedBody || note.isUnlinked) {
-      let linkPart = note.hasLoadedBody ? " · 0 links" : ""
-      return QueueCandidate(
-        note: note,
-        flag: .oldUnlinked,
-        reason: "Untouched \(formatAge(age))\(linkPart)",
-        priorityScore: 60.0 + ageBonus
-      )
-    }
-
-    var parts: [String] = []
-    if age >= 30 { parts.append(formatAge(age)) }
-    if note.hasLoadedBody { parts.append("\(note.wordCount) words") }
-    if note.hasLoadedBody && note.isUnlinked { parts.append("0 links") }
     return QueueCandidate(
       note: note,
-      flag: .review,
-      reason: parts.isEmpty ? note.objectType : parts.joined(separator: " · "),
-      priorityScore: 20.0 + ageBonus
+      flag: primaryFlag,
+      reason: reason,
+      priorityScore: primaryScore,
+      flags: orderedFlags
     )
+  }
+
+  private static func reasonText(for flag: QueueFlag, note: VaultNote, knownAge: Int?) -> String {
+    switch flag {
+    case .duplicate:
+      return "Possible duplicate"
+    case .shortNote:
+      let base: String
+      if note.wordCount <= 0 {
+        base = "Empty note (0 words)"
+      } else if note.wordCount == 1 {
+        base = "Only 1 word"
+      } else {
+        base = "Only \(note.wordCount) words"
+      }
+      if let age = knownAge, age >= 60 {
+        return "\(base) · \(formatAge(age))"
+      }
+      return base
+    case .oldBookmark:
+      let host = note.domain ?? "saved link"
+      if let age = knownAge, age >= 30 {
+        return "\(host) · \(formatAge(age))"
+      }
+      return host
+    case .oldUnlinked:
+      let agePart = knownAge.map(formatAge) ?? "old"
+      let linkPart = (note.hasLoadedBody && note.hasLoadedLinks) ? " · 0 links" : ""
+      return "Untouched \(agePart)\(linkPart)"
+    case .unreviewedDaily:
+      if let age = knownAge, age >= 30 {
+        return "Unreviewed daily note · \(formatAge(age))"
+      }
+      return "Unreviewed daily note"
+    case .oldDaily:
+      if let age = knownAge {
+        return "Old daily note · \(formatAge(age))"
+      }
+      return "Old daily note"
+    case .review:
+      var parts: [String] = []
+      if note.isWeblink {
+        parts.append(note.domain ?? "saved link")
+      }
+      if let age = knownAge, age >= 30 {
+        parts.append(formatAge(age))
+      }
+      if note.hasLoadedBody {
+        parts.append(note.wordCount == 1 ? "1 word" : "\(note.wordCount) words")
+      }
+      if note.hasLoadedBody && note.hasLoadedLinks && note.isUnlinked {
+        parts.append("0 links")
+      }
+      return parts.isEmpty ? note.objectType : parts.joined(separator: " · ")
+    }
   }
 
   private static func matches(candidate: QueueCandidate, filter: QueueFilter, today: CalendarDay) -> Bool {
     let note = candidate.note
-    let age = note.ageDays(on: today)
+    let knownAge = note.knownAgeDays(on: today)
 
     switch filter {
     case .all:
-      return !note.isDailyNote
+      return true
     case .duplicates:
-      return candidate.flag == .duplicate
+      return candidate.flags.contains(.duplicate)
     case .oldPages:
-      return !note.isDailyNote && !note.isWeblink && age >= 365
+      return !note.isDailyNote && !note.isWeblink && (knownAge ?? -1) >= 365
     case .weblinks:
       return note.isWeblink
     case .shortNotes:
       return note.isShortNote
     case .dailyNotes:
-      return note.isDailyNote && (note.reviewed == false || age >= 365)
+      return note.isDailyNote
     }
   }
 }

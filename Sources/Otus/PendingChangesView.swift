@@ -17,6 +17,14 @@ struct PendingChangesView: View {
     selectedTab == .pending ? state.pendingGroups : state.syncedGroups
   }
 
+  private var failedPendingCount: Int {
+    state.pendingGroups.filter { !($0.lastError ?? "").isEmpty }.count
+  }
+
+  private var waitingPendingCount: Int {
+    max(0, state.pendingGroups.count - failedPendingCount)
+  }
+
   var body: some View {
     ScrollView {
       VStack(alignment: .leading, spacing: 22) {
@@ -59,6 +67,22 @@ struct PendingChangesView: View {
               state.showSyncConfirmation = true
             }
 
+            if failedPendingCount > 0 {
+              OtusActionPill(
+                title: "Retry Failed (\(failedPendingCount))",
+                icon: "arrow.clockwise",
+                softTint: OtusPalette.rustSoft,
+                foreground: OtusPalette.rustText,
+                disabled: state.isSyncingPending || state.vaultSource?.kind != .capacitiesAPI
+              ) {
+                state.retryFailedPending()
+              }
+
+              Text("\(failedPendingCount) failed · \(waitingPendingCount) waiting")
+                .font(OtusType.metaStrong.monospacedDigit())
+                .foregroundStyle(OtusPalette.ochreText)
+            }
+
             if state.vaultSource?.kind != .capacitiesAPI {
               Text("Connect your Capacities API token to sync live changes.")
                 .font(OtusType.meta)
@@ -67,6 +91,19 @@ struct PendingChangesView: View {
 
             Spacer()
           }
+        } else if selectedTab == .synced && !state.syncedGroups.isEmpty {
+          HStack(spacing: 12) {
+            Text("\(state.syncedGroups.count) synced change\(state.syncedGroups.count == 1 ? "" : "s") recorded locally.")
+              .font(OtusType.meta)
+              .foregroundStyle(OtusPalette.mutedText)
+            Spacer()
+            OtusActionPill(
+              title: "Clear Synced",
+              icon: "trash"
+            ) {
+              state.clearSyncedPendingActions()
+            }
+          }
         }
 
         OtusRule()
@@ -74,7 +111,7 @@ struct PendingChangesView: View {
         if groups.isEmpty {
           emptyState
         } else {
-          VStack(spacing: 10) {
+          LazyVStack(spacing: 10) {
             ForEach(groups) { group in
               groupCard(group)
             }
