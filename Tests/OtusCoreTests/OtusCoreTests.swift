@@ -2,10 +2,53 @@ import Foundation
 import XCTest
 @testable import OtusCore
 
-// MARK: - Deterministic Mock URLProtocol (Zero Live Network in Tests)
+// MARK: - Thread-Safe Helpers & Deterministic Mock URLProtocol
+
+private final class LockedBox<Value>: @unchecked Sendable {
+  private let lock = NSLock()
+  private var storage: Value
+
+  init(_ value: Value) {
+    self.storage = value
+  }
+
+  var value: Value {
+    get {
+      lock.lock()
+      defer { lock.unlock() }
+      return storage
+    }
+    set {
+      lock.lock()
+      defer { lock.unlock() }
+      storage = newValue
+    }
+  }
+
+  @discardableResult
+  func withLock<R>(_ body: (inout Value) throws -> R) rethrows -> R {
+    lock.lock()
+    defer { lock.unlock() }
+    return try body(&storage)
+  }
+}
 
 private final class MockURLProtocol: URLProtocol {
-  static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
+  private static let handlerLock = NSLock()
+  private static var _handler: ((URLRequest) throws -> (HTTPURLResponse, Data))?
+
+  static var handler: ((URLRequest) throws -> (HTTPURLResponse, Data))? {
+    get {
+      handlerLock.lock()
+      defer { handlerLock.unlock() }
+      return _handler
+    }
+    set {
+      handlerLock.lock()
+      defer { handlerLock.unlock() }
+      _handler = newValue
+    }
+  }
 
   override class func canInit(with request: URLRequest) -> Bool { true }
   override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
@@ -29,6 +72,11 @@ private final class MockURLProtocol: URLProtocol {
 }
 
 final class OtusCoreTests: XCTestCase {
+  override func tearDown() {
+    MockURLProtocol.handler = nil
+    super.tearDown()
+  }
+
   private func makeMockClient(
     handler: @escaping (URLRequest) throws -> (HTTPURLResponse, Data)
   ) -> CapacitiesAPIClient {
@@ -228,17 +276,17 @@ final class OtusCoreTests: XCTestCase {
     let sourceId = "33333333-3333-4333-8333-333333333333"
     let targetId = "44444444-4444-4444-8444-444444444444"
     let loneTrashId = "55555555-5555-4555-8555-555555555555"
-    var callOrder: [String] = []
-    var shouldFailAppend = false
+    let callOrder = LockedBox<[String]>([])
+    let shouldFailAppend = LockedBox<Bool>(false)
 
     let client = makeMockClient { req in
       let url = req.url!
       let method = req.httpMethod ?? "GET"
-      callOrder.append("\(method) \(url.path)")
+      callOrder.withLock { $0.append("\(method) \(url.path)") }
 
       switch (method, url.path) {
       case ("POST", "/blocks/append"):
-        if shouldFailAppend {
+        if shouldFailAppend.value {
           return try self.jsonResp(url, status: 500, obj: ["error": "server error"])
         }
         XCTAssertNotNil(req.value(forHTTPHeaderField: "Idempotency-Key"))
@@ -272,7 +320,7 @@ final class OtusCoreTests: XCTestCase {
     let report1 = await PendingSyncEngine.syncPending(actions: ops, client: client, store: store1, today: today)
     XCTAssertEqual(report1.syncedIds.count, 3)
     XCTAssertTrue(report1.failedItems.isEmpty)
-    XCTAssertEqual(callOrder, ["POST /blocks/append", "DELETE /object", "DELETE /object"])
+    XCTAssertEqual(callOrder.value, ["POST /blocks/append", "DELETE /object", "DELETE /object"])
 
     let cachedAfter = try store1.loadCachedNotes()
     XCTAssertFalse(cachedAfter.contains { $0.id == sourceId })
@@ -280,8 +328,8 @@ final class OtusCoreTests: XCTestCase {
     XCTAssertTrue(cachedAfter.contains { $0.id == targetId })
 
     // Case 2: Failed append -> paired source MUST NOT be trashed!
-    shouldFailAppend = true
-    callOrder = []
+    shouldFailAppend.value = true
+    callOrder.value = []
     let store2 = try SQLiteStore(url: nil)
     try store2.upsertObjectSummaries([
       (CapacitiesObjectSummary(id: sourceId, structureId: "RootPage", title: "Dup Note"), "Page", []),
@@ -296,20 +344,21 @@ final class OtusCoreTests: XCTestCase {
     let report2 = await PendingSyncEngine.syncPending(actions: pairOps, client: client, store: store2, today: today)
     XCTAssertEqual(report2.syncedIds.count, 0)
     XCTAssertEqual(report2.failedItems.count, 2)
-    XCTAssertEqual(callOrder, ["POST /blocks/append"]) // DELETE was NEVER called!
+    XCTAssertEqual(callOrder.value, ["POST /blocks/append"]) // DELETE was NEVER called!
     XCTAssertTrue(try store2.loadCachedNotes().contains { $0.id == sourceId })
   }
 
   // MARK: - Local Backup Body Seeding & Deflated ZIP
 
   func testLocalBackupBodySeedingMatchesSyncedCapacitiesUUIDs() throws {
+    let today = CalendarDay(year: 2026, month: 12, day: 26)!
     let store = try SQLiteStore(url: nil)
     let uuid = "66666666-6666-4666-8666-666666666666"
     try store.upsertObjectSummaries([
       (CapacitiesObjectSummary(id: uuid, structureId: "RootPage", title: "Small Surface Area Software"), "Page", []),
     ])
 
-    let sample = SampleVault.make()
+    let sample = SampleVault.make(today: today)
     let seeded = try store.seedBodiesFromBackupNotes(sample.notes)
     XCTAssertEqual(seeded, 1)
 
@@ -510,5 +559,372 @@ final class OtusCoreTests: XCTestCase {
     let regSummary = PruningEngine.summarizePreview(for: regularNote)
     XCTAssertFalse(regSummary.hasImageAttachment)
     XCTAssertTrue(regSummary.summaryText.contains("Overview paragraph."))
+  }
+
+  // MARK: - Phase 1–3 Core Safety & Persistence Regressions
+
+  func testCalendarDayRejectsTrailingGarbageAndAcceptsValidISO() {
+    XCTAssertEqual(CalendarDay(isoString: "2026-12-26")?.isoString, "2026-12-26")
+    XCTAssertEqual(CalendarDay(isoString: "2026-12-26T14:30:00Z")?.isoString, "2026-12-26")
+    XCTAssertEqual(CalendarDay(isoString: "2026-12-26T14:30:00.123+02:00")?.isoString, "2026-12-26")
+    XCTAssertEqual(CalendarDay(isoString: "2026-12-26 09:15:00")?.isoString, "2026-12-26")
+
+    XCTAssertNil(CalendarDay(isoString: "2026-12-26abc"))
+    XCTAssertNil(CalendarDay(isoString: "2026-12-26-extra"))
+    XCTAssertNil(CalendarDay(isoString: "2026-12-26T25:00:00Z"))
+    XCTAssertNil(CalendarDay(isoString: "2026-12-26T12:99Z"))
+    XCTAssertNil(CalendarDay(isoString: "2026-12-26T"))
+    XCTAssertNil(CalendarDay(isoString: "2026-02-30"))
+  }
+
+  func testPendingSyncReportEqualityComparesFailedIDsAndReasons() {
+    let base = PendingSyncReport(
+      syncedIds: ["ok-1"],
+      failedItems: [(id: "fail-1", reason: "timeout")]
+    )
+    let same = PendingSyncReport(
+      syncedIds: ["ok-1"],
+      failedItems: [(id: "fail-1", reason: "timeout")]
+    )
+    let differentId = PendingSyncReport(
+      syncedIds: ["ok-1"],
+      failedItems: [(id: "fail-2", reason: "timeout")]
+    )
+    let differentReason = PendingSyncReport(
+      syncedIds: ["ok-1"],
+      failedItems: [(id: "fail-1", reason: "rate limit")]
+    )
+
+    XCTAssertEqual(base, same)
+    XCTAssertNotEqual(base, differentId)
+    XCTAssertNotEqual(base, differentReason)
+  }
+
+  func testCapacitiesAPIClientMaps403ToForbiddenAndRethrowsCancellation() async throws {
+    let forbiddenClient = makeMockClient { req in
+      try self.jsonResp(req.url!, status: 403, obj: ["message": "missing write scope"])
+    }
+    do {
+      _ = try await forbiddenClient.fetchSpace()
+      XCTFail("Expected CapacitiesAPIError.forbidden")
+    } catch let error as CapacitiesAPIError {
+      XCTAssertEqual(error, .forbidden("missing write scope"))
+    }
+
+    let cancelledClient = makeMockClient { _ in
+      throw URLError(.cancelled)
+    }
+    do {
+      _ = try await cancelledClient.fetchSpace()
+      XCTFail("Expected CancellationError")
+    } catch is CancellationError {
+      // Expected
+    } catch {
+      XCTFail("Expected CancellationError, got \(error)")
+    }
+  }
+
+  func testSQLiteStoreHydrationPreservesDeletedAndNilInboundLinks() throws {
+    let store = try SQLiteStore(url: nil)
+    let objA = "aaaaaaaa-1111-4111-8111-111111111111"
+    let objB = "bbbbbbbb-2222-4222-8222-222222222222"
+    let linkId = "cccccccc-3333-4333-8333-333333333333"
+
+    try store.upsertObjectSummaries([
+      (CapacitiesObjectSummary(id: objA, structureId: "RootPage", title: "Note A"), "Page", []),
+      (CapacitiesObjectSummary(id: objB, structureId: "RootPage", title: "Note B"), "Page", []),
+    ])
+
+    try store.saveHydratedObject(
+      id: objA,
+      structureId: "RootPage",
+      objectType: "Page",
+      fallbackTitle: "Note A",
+      rawMarkdown: "Body A",
+      inboundLinkIds: [linkId],
+      outboundLinkIds: []
+    )
+    let hydratedA = try XCTUnwrap(try store.loadCachedNote(id: objA))
+    XCTAssertTrue(hydratedA.hasLoadedLinks)
+    XCTAssertEqual(hydratedA.inboundLinks, [linkId])
+
+    // nil inboundLinkIds must preserve existing links and links_hydrated flag.
+    try store.saveHydratedObject(
+      id: objA,
+      structureId: "RootPage",
+      objectType: "Page",
+      fallbackTitle: "Note A",
+      rawMarkdown: "Updated Body A",
+      inboundLinkIds: nil,
+      outboundLinkIds: []
+    )
+    let refreshedA = try XCTUnwrap(try store.loadCachedNote(id: objA))
+    XCTAssertTrue(refreshedA.hasLoadedLinks)
+    XCTAssertEqual(refreshedA.inboundLinks, [linkId])
+
+    // Hydrating body with nil inboundLinkIds on an unlinked stub must NOT mark links_hydrated = true.
+    try store.saveHydratedObject(
+      id: objB,
+      structureId: "RootPage",
+      objectType: "Page",
+      fallbackTitle: "Note B",
+      rawMarkdown: "Body B",
+      inboundLinkIds: nil,
+      outboundLinkIds: []
+    )
+    let hydratedB = try XCTUnwrap(try store.loadCachedNote(id: objB))
+    XCTAssertTrue(hydratedB.hasLoadedBody)
+    XCTAssertFalse(hydratedB.hasLoadedLinks)
+    XCTAssertFalse(hydratedB.isUnlinked)
+
+    // In-flight hydrate after soft-delete must NOT resurrect the deleted row.
+    try store.markCachedObjectDeleted(id: objB)
+    try store.saveHydratedObject(
+      id: objB,
+      structureId: "RootPage",
+      objectType: "Page",
+      fallbackTitle: "Note B",
+      rawMarkdown: "Stale Body B",
+      inboundLinkIds: [],
+      outboundLinkIds: []
+    )
+    XCTAssertNil(try store.loadCachedNote(id: objB))
+  }
+
+  func testSQLiteStoreBackupSeedSkipsStaleAndCrossTypeAndCountsActualChanges() throws {
+    let store = try SQLiteStore(url: nil)
+    let staleId = "11111111-1111-4111-8111-000000000001"
+    let freshId = "11111111-1111-4111-8111-000000000002"
+    let alreadyId = "11111111-1111-4111-8111-000000000003"
+    let wrongTypeId = "11111111-1111-4111-8111-000000000004"
+
+    try store.upsertObjectSummaries([
+      (CapacitiesObjectSummary(id: staleId, structureId: "RootPage", title: "Stale Note"), "Page", []),
+      (CapacitiesObjectSummary(id: freshId, structureId: "RootPage", title: "Fresh Note"), "Page", []),
+      (CapacitiesObjectSummary(id: alreadyId, structureId: "RootPage", title: "Already Hydrated"), "Page", []),
+      (CapacitiesObjectSummary(id: wrongTypeId, structureId: "MediaWebResource", title: "Shared Title"), "Weblink", []),
+    ])
+    // Delta-invalidate staleId so body_stale = 1.
+    try store.upsertObjectSummaries([
+      (CapacitiesObjectSummary(id: staleId, structureId: "RootPage", title: "Stale Note"), "Page", []),
+    ], invalidateBodies: true)
+    try store.saveHydratedObject(
+      id: alreadyId,
+      structureId: "RootPage",
+      objectType: "Page",
+      fallbackTitle: "Already Hydrated",
+      rawMarkdown: "Original API text",
+      inboundLinkIds: [],
+      outboundLinkIds: []
+    )
+
+    let backupNotes: [VaultNote] = [
+      VaultNote(id: "b1", title: "Stale Note", objectType: "Page", bodyMarkdown: "Old backup text", wordCount: 3),
+      VaultNote(id: "b2", title: "Fresh Note", objectType: "Page", bodyMarkdown: "Fresh backup text", wordCount: 3),
+      VaultNote(id: "b3", title: "Already Hydrated", objectType: "Page", bodyMarkdown: "Backup overwrite", wordCount: 2),
+      VaultNote(id: "b4", title: "Shared Title", objectType: "Page", bodyMarkdown: "Wrong object type", wordCount: 3),
+    ]
+
+    let updated = try store.seedBodiesFromBackupNotes(backupNotes)
+    XCTAssertEqual(updated, 1)
+
+    XCTAssertFalse(try XCTUnwrap(try store.loadCachedNote(id: staleId)).hasLoadedBody)
+    XCTAssertTrue(try XCTUnwrap(try store.loadCachedNote(id: freshId)).hasLoadedBody)
+    XCTAssertEqual(try XCTUnwrap(try store.loadCachedNote(id: alreadyId)).bodyMarkdown, "Original API text")
+    XCTAssertFalse(try XCTUnwrap(try store.loadCachedNote(id: wrongTypeId)).hasLoadedBody)
+  }
+
+  func testSQLiteStoreNoteSummariesUpdatedAtSkippedAndBulkBatchUndo() throws {
+    let today = CalendarDay(year: 2026, month: 12, day: 27)!
+    let store = try SQLiteStore(url: nil)
+    let id1 = "11111111-aaaa-4aaa-8aaa-000000000001"
+    let id2 = "11111111-aaaa-4aaa-8aaa-000000000002"
+    let id3 = "11111111-aaaa-4aaa-8aaa-000000000003"
+
+    try store.saveHydratedObject(
+      id: id1,
+      structureId: "RootPage",
+      objectType: "Page",
+      fallbackTitle: "Summary Check",
+      rawMarkdown: "Alpha beta gamma delta epsilon.",
+      inboundLinkIds: [id2],
+      outboundLinkIds: [id3]
+    )
+
+    let summaries = try store.loadCachedNoteSummaries()
+    let summary = try XCTUnwrap(summaries.first { $0.id == id1 })
+    XCTAssertEqual(summary.title, "Summary Check")
+    XCTAssertEqual(summary.inboundLinkCount, 1)
+    XCTAssertEqual(summary.outboundLinkCount, 1)
+    XCTAssertEqual(summary.wordCount, 5)
+    XCTAssertTrue(summary.hasLoadedBody)
+    XCTAssertTrue(summary.hasLoadedLinks)
+
+    // Persist skipped decision and verify updatedAtISO is populated.
+    let skipDecision = NoteDecision(
+      noteId: id1,
+      noteTitle: "Summary Check",
+      noteObjectType: "Page",
+      status: .skipped,
+      decidedDay: today
+    )
+    try store.commitBulkDecisions([skipDecision])
+    let loadedAfterSkip = try store.loadDecisions()
+    XCTAssertEqual(loadedAfterSkip[id1]?.status, .skipped)
+    XCTAssertFalse((loadedAfterSkip[id1]?.updatedAtISO ?? "").isEmpty)
+
+    // Seed prior decision on id2, then bulk trash id2 + id3 and undo atomically.
+    let keptId2 = NoteDecision(
+      noteId: id2,
+      noteTitle: "Note Two",
+      noteObjectType: "Page",
+      status: .kept,
+      decidedDay: today
+    )
+    try store.saveDecision(keptId2)
+
+    let trash2 = PendingAction(id: "bulk-t-2", kind: .trash, sourceNoteId: id2, sourceTitle: "Note Two", sourceObjectType: "Page", createdDay: today)
+    let trash3 = PendingAction(id: "bulk-t-3", kind: .trash, sourceNoteId: id3, sourceTitle: "Note Three", sourceObjectType: "Page", createdDay: today)
+    let dec2 = NoteDecision(noteId: id2, noteTitle: "Note Two", noteObjectType: "Page", status: .trashed, decidedDay: today)
+    let dec3 = NoteDecision(noteId: id3, noteTitle: "Note Three", noteObjectType: "Page", status: .trashed, decidedDay: today)
+
+    try store.commitBulkTrash(decisions: [dec2, dec3], trashActions: [trash2, trash3])
+    XCTAssertEqual(try store.loadPendingActions().count, 2)
+    XCTAssertEqual(try store.loadDecisions()[id2]?.status, .trashed)
+    XCTAssertEqual(try store.loadDecisions()[id3]?.status, .trashed)
+
+    try store.applyBatchUndo([
+      (noteId: id2, previousDecision: keptId2, deletePendingIds: ["bulk-t-2"], recreatePendingActions: []),
+      (noteId: id3, previousDecision: nil, deletePendingIds: ["bulk-t-3"], recreatePendingActions: []),
+    ])
+    XCTAssertTrue(try store.loadPendingActions().isEmpty)
+    XCTAssertEqual(try store.loadDecisions()[id2]?.status, .kept)
+    XCTAssertNil(try store.loadDecisions()[id3])
+  }
+
+  func testPendingSyncBlocksSelfChainedAndTrashedTargetMergesAndEmitsProgress() async throws {
+    let today = CalendarDay(year: 2026, month: 12, day: 27)!
+    let noteA = "aaaaaaaa-0000-4000-8000-000000000001"
+    let noteB = "aaaaaaaa-0000-4000-8000-000000000002"
+    let noteC = "aaaaaaaa-0000-4000-8000-000000000003"
+    let noteD = "aaaaaaaa-0000-4000-8000-000000000004"
+    let noteE = "aaaaaaaa-0000-4000-8000-000000000005"
+    let noteSelf = "aaaaaaaa-0000-4000-8000-000000000006"
+
+    let calls = LockedBox<[String]>([])
+    let progressEvents = LockedBox<[SyncProgress]>([])
+
+    let client = makeMockClient { req in
+      let url = req.url!
+      let method = req.httpMethod ?? "GET"
+      calls.withLock { $0.append("\(method) \(url.path)") }
+      switch (method, url.path) {
+      case ("POST", "/blocks/append"):
+        return try self.jsonResp(url, obj: ["id": noteC, "structureId": "RootPage"])
+      case ("DELETE", "/object"):
+        return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data())
+      default:
+        return try self.jsonResp(url, status: 404, obj: ["error": "unexpected"])
+      }
+    }
+
+    let store = try SQLiteStore(url: nil)
+    try store.upsertObjectSummaries([
+      (CapacitiesObjectSummary(id: noteA, structureId: "RootPage", title: "A"), "Page", []),
+      (CapacitiesObjectSummary(id: noteB, structureId: "RootPage", title: "B"), "Page", []),
+      (CapacitiesObjectSummary(id: noteC, structureId: "RootPage", title: "C"), "Page", []),
+      (CapacitiesObjectSummary(id: noteD, structureId: "RootPage", title: "D"), "Page", []),
+      (CapacitiesObjectSummary(id: noteE, structureId: "RootPage", title: "E"), "Page", []),
+      (CapacitiesObjectSummary(id: noteSelf, structureId: "RootPage", title: "Self"), "Page", []),
+    ])
+
+    let ops: [PendingAction] = [
+      // Self merge: must fail both merge and paired trash.
+      PendingAction(id: "m-self", kind: .mergeAppend, pairGroupId: "p-self", sourceNoteId: noteSelf, sourceTitle: "Self", sourceObjectType: "Page", targetNoteId: noteSelf, targetTitle: "Self", targetObjectType: "Page", appendMarkdown: "### Self", createdDay: today),
+      PendingAction(id: "t-self", kind: .trash, pairGroupId: "p-self", sourceNoteId: noteSelf, sourceTitle: "Self", sourceObjectType: "Page", targetNoteId: noteSelf, targetTitle: "Self", targetObjectType: "Page", createdDay: today),
+      // Chained merge A -> B and B -> C: A -> B must fail and skip A trash; B -> C succeeds.
+      PendingAction(id: "m-ab", kind: .mergeAppend, pairGroupId: "p-ab", sourceNoteId: noteA, sourceTitle: "A", sourceObjectType: "Page", targetNoteId: noteB, targetTitle: "B", targetObjectType: "Page", appendMarkdown: "### From A", createdDay: today),
+      PendingAction(id: "t-ab", kind: .trash, pairGroupId: "p-ab", sourceNoteId: noteA, sourceTitle: "A", sourceObjectType: "Page", targetNoteId: noteB, targetTitle: "B", targetObjectType: "Page", createdDay: today),
+      PendingAction(id: "m-bc", kind: .mergeAppend, pairGroupId: "p-bc", sourceNoteId: noteB, sourceTitle: "B", sourceObjectType: "Page", targetNoteId: noteC, targetTitle: "C", targetObjectType: "Page", appendMarkdown: "### From B", createdDay: today),
+      PendingAction(id: "t-bc", kind: .trash, pairGroupId: "p-bc", sourceNoteId: noteB, sourceTitle: "B", sourceObjectType: "Page", targetNoteId: noteC, targetTitle: "C", targetObjectType: "Page", createdDay: today),
+      // Merge D -> E plus standalone trash(E): all three must fail safely.
+      PendingAction(id: "m-de", kind: .mergeAppend, pairGroupId: "p-de", sourceNoteId: noteD, sourceTitle: "D", sourceObjectType: "Page", targetNoteId: noteE, targetTitle: "E", targetObjectType: "Page", appendMarkdown: "### From D", createdDay: today),
+      PendingAction(id: "t-de", kind: .trash, pairGroupId: "p-de", sourceNoteId: noteD, sourceTitle: "D", sourceObjectType: "Page", targetNoteId: noteE, targetTitle: "E", targetObjectType: "Page", createdDay: today),
+      PendingAction(id: "t-e", kind: .trash, sourceNoteId: noteE, sourceTitle: "E", sourceObjectType: "Page", createdDay: today),
+    ]
+    for op in ops { try store.savePendingAction(op) }
+
+    let report = await PendingSyncEngine.syncPending(
+      actions: ops,
+      client: client,
+      store: store,
+      today: today,
+      onProgress: { progress in
+        progressEvents.withLock { $0.append(progress) }
+      }
+    )
+
+    XCTAssertEqual(Set(report.syncedIds), Set(["m-bc"]))
+    XCTAssertEqual(report.failedItems.count, 8)
+    XCTAssertEqual(calls.value, ["POST /blocks/append"])
+    XCTAssertFalse(progressEvents.value.isEmpty)
+    XCTAssertEqual(progressEvents.value.last?.completed, ops.count)
+    XCTAssertEqual(progressEvents.value.last?.total, ops.count)
+
+    XCTAssertNotNil(try store.loadCachedNote(id: noteA))
+    // B stays alive because pending m-ab still targets B, preventing premature Trash.
+    XCTAssertNotNil(try store.loadCachedNote(id: noteB))
+    XCTAssertNotNil(try store.loadCachedNote(id: noteC))
+    XCTAssertNotNil(try store.loadCachedNote(id: noteD))
+    XCTAssertNotNil(try store.loadCachedNote(id: noteE))
+    XCTAssertNotNil(try store.loadCachedNote(id: noteSelf))
+  }
+
+  func testPendingSyncCancellationReturnsPartialReportWithoutStampingErrors() async throws {
+    let today = CalendarDay(year: 2026, month: 12, day: 27)!
+    let ids = [
+      "dddddddd-0000-4000-8000-000000000001",
+      "dddddddd-0000-4000-8000-000000000002",
+      "dddddddd-0000-4000-8000-000000000003",
+    ]
+
+    let client = makeMockClient { req in
+      (HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data())
+    }
+
+    let store = try SQLiteStore(url: nil)
+    let ops = ids.enumerated().map { idx, id in
+      PendingAction(
+        id: "cancel-t-\(idx + 1)",
+        kind: .trash,
+        sourceNoteId: id,
+        sourceTitle: "Trash \(idx + 1)",
+        sourceObjectType: "Page",
+        createdDay: today
+      )
+    }
+    for op in ops { try store.savePendingAction(op) }
+
+    // Run in a dedicated Task and cancel deterministically inside onProgress right after cancel-t-1 commits.
+    let report = await Task<PendingSyncReport, Never> {
+      await PendingSyncEngine.syncPending(
+        actions: ops,
+        client: client,
+        store: store,
+        today: today,
+        onProgress: { progress in
+          if progress.completed == 1 {
+            withUnsafeCurrentTask { $0?.cancel() }
+          }
+        }
+      )
+    }.value
+
+    XCTAssertEqual(report.syncedIds, ["cancel-t-1"])
+    XCTAssertTrue(report.failedItems.isEmpty)
+
+    let remaining = try store.loadPendingActions().filter { $0.status == .pending }
+    XCTAssertEqual(Set(remaining.map(\.id)), Set(["cancel-t-2", "cancel-t-3"]))
+    XCTAssertTrue(remaining.allSatisfy { $0.lastError == nil })
   }
 }
