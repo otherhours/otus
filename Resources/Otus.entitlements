@@ -2,9 +2,10 @@
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
+  <!-- App Sandbox isolates app storage under ~/Library/Containers/com.otherhours.otus/ (including Application Support/Otus/otus.sqlite). -->
   <key>com.apple.security.app-sandbox</key>
   <true/>
-  <!-- Outbound HTTPS strictly for Capacities REST API 2.0 (https://api.capacities.io). Zero telemetry or third-party endpoints. -->
+  <!-- Permits general outbound client networking inside App Sandbox; restricting traffic to https://api.capacities.io is enforced by app code, not this entitlement. -->
   <key>com.apple.security.network.client</key>
   <true/>
   <!-- User-selected file picker for seeding local SQLite bodies from a backup/ZIP and exporting the Cursor mirror folder. -->
