@@ -12,11 +12,23 @@ struct QueueView: View {
   @State private var mergeSearch: String = ""
   @State private var selectedTargetId: String? = nil
   @State private var mergeMarkdownDraft: String = ""
+  @State private var mergeDraftAutoText: String = ""
+  @State private var mergeDraftSourceId: String? = nil
+  @State private var mergeTextEditedByUser: Bool = false
   @State private var mergeWinnerId: String? = nil
   @State private var expandedCardIds: Set<String> = []
   @State private var showMergeTextEditor: Bool = false
   @State private var showTrashPicker: Bool = false
   @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+  private var isEditingAnyPanel: Bool {
+    activePanel != .none || showTrashPicker || mergeWinnerId != nil
+  }
+
+  private var mergeDraftSourceHydrated: Bool {
+    guard let id = mergeDraftSourceId, let note = state.notesById[id] else { return false }
+    return note.hasLoadedBody
+  }
 
   enum ActionPanel: Equatable {
     case none
@@ -34,7 +46,9 @@ struct QueueView: View {
       } else if let candidate = state.currentCandidate {
         let note = state.notesById[candidate.note.id] ?? candidate.note
         if let partnerId = candidate.duplicatePartnerId,
-           let partner = state.notesById[partnerId] {
+           let partner = state.notesById[partnerId],
+           !state.isNoteTrashedOrMerged(partnerId),
+           !state.isPendingTrashSource(partnerId) {
           duplicateCompareStage(candidate: candidate, source: note, partner: partner)
         } else {
           noteStage(candidate)
@@ -43,11 +57,36 @@ struct QueueView: View {
         emptyQueueView
       }
     }
-    .onChange(of: state.currentCandidate?.id) { _, _ in
-      resetPanels()
+    .onChange(of: state.currentCandidate?.id) { oldId, newId in
+      if oldId != newId {
+        resetPanels()
+      }
+    }
+    .onChange(of: isEditingAnyPanel) { _, editing in
+      state.setEditingQueueDraft(editing)
+    }
+    .onChange(of: mergeMarkdownDraft) { _, newValue in
+      if newValue != mergeDraftAutoText {
+        mergeTextEditedByUser = true
+      }
+    }
+    .onChange(of: mergeDraftSourceHydrated) { _, hydrated in
+      guard hydrated,
+            !mergeTextEditedByUser,
+            let sourceId = mergeDraftSourceId,
+            let liveSource = state.notesById[sourceId] else {
+        return
+      }
+      let composed = PruningEngine.composeMergeMarkdown(source: liveSource, day: .today())
+      mergeDraftAutoText = composed
+      mergeMarkdownDraft = composed
     }
     .onAppear {
+      state.setEditingQueueDraft(isEditingAnyPanel)
       state.hydrateUpcomingCandidates()
+    }
+    .onDisappear {
+      state.setEditingQueueDraft(false)
     }
   }
 
@@ -445,16 +484,21 @@ struct QueueView: View {
       Spacer(minLength: 0)
 
       // Card-level primary decision
+      let mergeBlockReason = state.mergeBlockReason(source: other, target: note)
       Button {
         activePanel = .none
         showTrashPicker = false
         if isWinner {
           mergeWinnerId = nil
           showMergeTextEditor = false
+          mergeDraftSourceId = nil
+          mergeTextEditedByUser = false
+          mergeDraftAutoText = ""
+          mergeMarkdownDraft = ""
         } else {
           mergeWinnerId = note.id
           showMergeTextEditor = false
-          mergeMarkdownDraft = PruningEngine.composeMergeMarkdown(source: other, day: .today())
+          prepareMergeDraft(for: other)
         }
       } label: {
         HStack(spacing: 6) {
@@ -466,17 +510,19 @@ struct QueueView: View {
         .frame(maxWidth: .infinity)
         .padding(.vertical, 9)
         .padding(.horizontal, 12)
-        .foregroundStyle(isWinner ? .white : (isLoser ? OtusPalette.mutedText : OtusPalette.mossText))
+        .foregroundStyle(isWinner ? .white : (mergeBlockReason != nil ? OtusPalette.mutedText : (isLoser ? OtusPalette.mutedText : OtusPalette.mossText)))
         .background(
           RoundedRectangle(cornerRadius: 10, style: .continuous)
-            .fill(isWinner ? OtusPalette.mossFill : (isLoser ? OtusPalette.elevatedSurface : OtusPalette.mossSoft))
+            .fill(isWinner ? OtusPalette.mossFill : (isLoser || mergeBlockReason != nil ? OtusPalette.elevatedSurface : OtusPalette.mossSoft))
         )
         .overlay(
           RoundedRectangle(cornerRadius: 10, style: .continuous)
-            .strokeBorder(isWinner ? .clear : (isLoser ? OtusPalette.hairline : OtusPalette.mossFill.opacity(0.28)), lineWidth: 0.75)
+            .strokeBorder(isWinner ? .clear : (isLoser || mergeBlockReason != nil ? OtusPalette.hairline : OtusPalette.mossFill.opacity(0.28)), lineWidth: 0.75)
         )
       }
       .buttonStyle(.plain)
+      .disabled(mergeBlockReason != nil && !isWinner)
+      .help(mergeBlockReason ?? "")
     }
     .padding(18)
     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -709,10 +755,21 @@ struct QueueView: View {
   }
 
   private func duplicateMergeConfirmDock(winner: VaultNote, loser: VaultNote) -> some View {
-    HStack(spacing: 10) {
+    let winnerLive = state.notesById[winner.id] ?? winner
+    let loserLive = state.notesById[loser.id] ?? loser
+    let isHydratingLoser = state.hydratingNoteIds.contains(loserLive.id)
+    let needsHydration = !loserLive.hasLoadedBody
+    let blockReason = state.mergeBlockReason(source: loserLive, target: winnerLive)
+    let mergeDisabled = needsHydration || blockReason != nil
+
+    return HStack(spacing: 10) {
       OtusActionPill(title: "Cancel", keyHint: "Esc") {
         mergeWinnerId = nil
         showMergeTextEditor = false
+        mergeDraftSourceId = nil
+        mergeTextEditedByUser = false
+        mergeDraftAutoText = ""
+        mergeMarkdownDraft = ""
       }
 
       OtusActionPill(
@@ -723,11 +780,34 @@ struct QueueView: View {
         showMergeTextEditor.toggle()
       }
 
-      if loser.hasLoadedBody && !loser.inboundLinks.isEmpty {
+      if needsHydration {
+        if isHydratingLoser {
+          HStack(spacing: 6) {
+            ProgressView().controlSize(.small)
+            Text("Fetching source text…")
+              .font(OtusType.meta)
+              .foregroundStyle(OtusPalette.mutedText)
+          }
+        } else {
+          OtusActionPill(title: "Fetch Source Text", icon: "icloud.and.arrow.down") {
+            state.hydrateNoteIfNeeded(loserLive.id, force: true)
+          }
+        }
+      } else if let blockReason {
+        HStack(spacing: 5) {
+          Image(systemName: "exclamationmark.octagon")
+            .font(.system(size: 11.5))
+          Text(blockReason)
+            .font(OtusType.meta)
+            .lineLimit(1)
+        }
+        .foregroundStyle(OtusPalette.rustText)
+        .help(blockReason)
+      } else if loserLive.hasLoadedBody && !loserLive.inboundLinks.isEmpty {
         HStack(spacing: 5) {
           Image(systemName: "exclamationmark.triangle")
             .font(.system(size: 11.5))
-          Text("\(loser.inboundLinks.count) link\(loser.inboundLinks.count == 1 ? "" : "s") point to “\(shortLabel(loser.title))”")
+          Text("\(loserLive.inboundLinks.count) link\(loserLive.inboundLinks.count == 1 ? "" : "s") point to “\(shortLabel(loserLive.title))”")
             .font(OtusType.meta)
         }
         .foregroundStyle(OtusPalette.ochreText)
@@ -736,13 +816,16 @@ struct QueueView: View {
       Spacer()
 
       OtusActionPill(
-        title: "Merge “\(shortLabel(loser.title))” into “\(shortLabel(winner.title))”",
+        title: "Merge “\(shortLabel(loserLive.title))” into “\(shortLabel(winnerLive.title))”",
         icon: "arrow.triangle.merge",
         keyHint: "⌘↩",
-        tint: OtusPalette.mossFill
+        tint: OtusPalette.mossFill,
+        disabled: mergeDisabled
       ) {
-        state.queueMerge(source: loser, into: winner, appendMarkdown: mergeMarkdownDraft)
-        resetPanels()
+        guard !mergeDisabled else { return }
+        if state.queueMerge(source: loserLive, into: winnerLive, appendMarkdown: mergeMarkdownDraft) {
+          resetPanels()
+        }
       }
       .keyboardShortcut(.return, modifiers: [.command])
     }
@@ -754,9 +837,12 @@ struct QueueView: View {
   }
 
   private func duplicateMergeEditorDrawer(winner: VaultNote, loser: VaultNote) -> some View {
-    VStack(alignment: .leading, spacing: 8) {
+    let loserLive = state.notesById[loser.id] ?? loser
+    let isHydratingLoser = state.hydratingNoteIds.contains(loserLive.id)
+
+    return VStack(alignment: .leading, spacing: 8) {
       HStack {
-        Text("Text appended to “\(winner.title)” (editable — “\(loser.title)” moves to Trash only if append succeeds):")
+        Text("Text appended to “\(winner.title)” (editable — “\(loserLive.title)” moves to Trash only if append succeeds):")
           .font(OtusType.metaStrong)
           .foregroundStyle(OtusPalette.mutedText)
         Spacer()
@@ -764,6 +850,27 @@ struct QueueView: View {
           .buttonStyle(.plain)
           .font(OtusType.metaStrong)
           .foregroundStyle(OtusPalette.mutedText)
+      }
+      if !loserLive.hasLoadedBody {
+        HStack(spacing: 8) {
+          if isHydratingLoser {
+            ProgressView().controlSize(.small)
+            Text("Fetching “\(loserLive.title)” from Capacities before merging…")
+              .font(OtusType.meta)
+              .foregroundStyle(OtusPalette.mutedText)
+          } else {
+            Image(systemName: "exclamationmark.triangle")
+              .font(.system(size: 11.5))
+              .foregroundStyle(OtusPalette.ochreText)
+            Text("Source note text isn't cached yet — merge is paused until it loads.")
+              .font(OtusType.meta)
+              .foregroundStyle(OtusPalette.ochreText)
+            Spacer()
+            OtusActionPill(title: "Fetch Now", icon: "icloud.and.arrow.down") {
+              state.hydrateNoteIfNeeded(loserLive.id, force: true)
+            }
+          }
+        }
       }
       TextEditor(text: $mergeMarkdownDraft)
         .font(OtusType.mono)
@@ -776,7 +883,10 @@ struct QueueView: View {
   }
 
   private func duplicateTrashPickerDrawer(source: VaultNote, partner: VaultNote) -> some View {
-    HStack(spacing: 12) {
+    let sourceBlock = state.trashBlockReason(for: source.id)
+    let partnerBlock = state.trashBlockReason(for: partner.id)
+
+    return HStack(spacing: 12) {
       Text("Which note should move to recoverable Capacities Trash?")
         .font(OtusType.control)
       Spacer()
@@ -784,20 +894,26 @@ struct QueueView: View {
         title: "Trash “\(shortLabel(source.title))”",
         icon: "trash",
         softTint: OtusPalette.rustSoft,
-        foreground: OtusPalette.rustText
+        foreground: OtusPalette.rustText,
+        disabled: sourceBlock != nil
       ) {
-        state.queueTrash(source)
-        resetPanels()
+        if state.queueTrash(source) {
+          resetPanels()
+        }
       }
+      .help(sourceBlock ?? "Move “\(source.title)” to recoverable Capacities Trash")
       OtusActionPill(
         title: "Trash “\(shortLabel(partner.title))”",
         icon: "trash",
         softTint: OtusPalette.rustSoft,
-        foreground: OtusPalette.rustText
+        foreground: OtusPalette.rustText,
+        disabled: partnerBlock != nil
       ) {
-        state.queueTrash(partner)
-        resetPanels()
+        if state.queueTrash(partner) {
+          resetPanels()
+        }
       }
+      .help(partnerBlock ?? "Move “\(partner.title)” to recoverable Capacities Trash")
       Button("Cancel") { showTrashPicker = false }
         .buttonStyle(.plain)
         .font(OtusType.metaStrong)
@@ -1117,15 +1233,23 @@ struct QueueView: View {
       }
 
     case .merge:
+      let sourceLive = state.notesById[note.id] ?? note
+      let isHydratingSource = state.hydratingNoteIds.contains(sourceLive.id)
+      let needsHydration = !sourceLive.hasLoadedBody
       let targets = PruningEngine.suggestedMergeTargets(
-        for: note,
+        for: sourceLive,
         duplicatePartnerId: candidate.duplicatePartnerId,
         in: state.notes,
         decisions: state.decisions,
         searchQuery: mergeSearch,
         limit: 8
-      )
+      ).filter { t in
+        guard let targetNote = state.notesById[t.noteId] else { return false }
+        return state.mergeBlockReason(source: sourceLive, target: targetNote) == nil
+      }
       let chosenTarget = selectedTargetId.flatMap { state.notesById[$0] }
+      let mergeBlockReason = chosenTarget.flatMap { state.mergeBlockReason(source: sourceLive, target: $0) }
+      let mergeDisabled = needsHydration || mergeBlockReason != nil
 
       VStack(alignment: .leading, spacing: 12) {
         HStack {
@@ -1204,12 +1328,44 @@ struct QueueView: View {
               .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous).strokeBorder(OtusPalette.hairline, lineWidth: 0.75))
           }
 
+          if needsHydration {
+            HStack(spacing: 8) {
+              if isHydratingSource {
+                ProgressView().controlSize(.small)
+                Text("Fetching “\(sourceLive.title)” from Capacities before merging…")
+                  .font(OtusType.meta)
+                  .foregroundStyle(OtusPalette.mutedText)
+              } else {
+                Image(systemName: "exclamationmark.triangle")
+                  .font(.system(size: 11.5))
+                  .foregroundStyle(OtusPalette.ochreText)
+                Text("Source note text isn't cached yet — merge is paused until it loads.")
+                  .font(OtusType.meta)
+                  .foregroundStyle(OtusPalette.ochreText)
+                Spacer()
+                OtusActionPill(title: "Fetch Now", icon: "icloud.and.arrow.down") {
+                  state.hydrateNoteIfNeeded(sourceLive.id, force: true)
+                }
+              }
+            }
+          }
+
           HStack {
-            if note.hasLoadedBody && !note.inboundLinks.isEmpty {
+            if let mergeBlockReason {
+              HStack(spacing: 5) {
+                Image(systemName: "exclamationmark.octagon")
+                  .font(.system(size: 11.5))
+                Text(mergeBlockReason)
+                  .font(OtusType.meta)
+                  .lineLimit(1)
+              }
+              .foregroundStyle(OtusPalette.rustText)
+              .help(mergeBlockReason)
+            } else if sourceLive.hasLoadedBody && !sourceLive.inboundLinks.isEmpty {
               HStack(spacing: 5) {
                 Image(systemName: "exclamationmark.triangle")
                   .font(.system(size: 11.5))
-                Text("\(note.inboundLinks.count) note\(note.inboundLinks.count == 1 ? "" : "s") link to the old note")
+                Text("\(sourceLive.inboundLinks.count) note\(sourceLive.inboundLinks.count == 1 ? "" : "s") link to the old note")
                   .font(OtusType.meta)
               }
               .foregroundStyle(OtusPalette.ochreText)
@@ -1219,10 +1375,13 @@ struct QueueView: View {
               title: "Queue Merge & Trash",
               icon: "arrow.triangle.merge",
               keyHint: "⌘↩",
-              tint: OtusPalette.mossFill
+              tint: OtusPalette.mossFill,
+              disabled: mergeDisabled
             ) {
-              state.queueMerge(source: note, into: target, appendMarkdown: mergeMarkdownDraft)
-              resetPanels()
+              guard !mergeDisabled else { return }
+              if state.queueMerge(source: sourceLive, into: target, appendMarkdown: mergeMarkdownDraft) {
+                resetPanels()
+              }
             }
             .keyboardShortcut(.return, modifiers: [.command])
           }
@@ -1283,16 +1442,20 @@ struct QueueView: View {
 
       Spacer()
 
+      let trashBlock = state.trashBlockReason(for: note.id)
       OtusActionPill(
         title: "Trash",
         icon: "trash",
         keyHint: "⌫",
         softTint: OtusPalette.rustSoft,
-        foreground: OtusPalette.rustText
+        foreground: OtusPalette.rustText,
+        disabled: trashBlock != nil
       ) {
-        state.queueTrash(note)
-        resetPanels()
+        if state.queueTrash(note) {
+          resetPanels()
+        }
       }
+      .help(trashBlock ?? "Queue note for recoverable Capacities Trash (⌫)")
     }
     .padding(.horizontal, 28)
     .padding(.vertical, 14)
@@ -1426,22 +1589,45 @@ struct QueueView: View {
     reworkNoteText = ""
   }
 
+  private func prepareMergeDraft(for source: VaultNote) {
+    let liveSource = state.notesById[source.id] ?? source
+    mergeDraftSourceId = liveSource.id
+    mergeTextEditedByUser = false
+    if liveSource.hasLoadedBody {
+      let composed = PruningEngine.composeMergeMarkdown(source: liveSource, day: .today())
+      mergeDraftAutoText = composed
+      mergeMarkdownDraft = composed
+    } else {
+      mergeDraftAutoText = ""
+      mergeMarkdownDraft = ""
+      state.hydrateNoteIfNeeded(liveSource.id, force: true)
+    }
+  }
+
   private func openMerge(for candidate: QueueCandidate, note: VaultNote, preselectedTarget: VaultNote? = nil) {
+    let sourceLive = state.notesById[note.id] ?? note
     activePanel = .merge
     mergeSearch = ""
-    mergeMarkdownDraft = PruningEngine.composeMergeMarkdown(source: note, day: .today())
-    if let preselectedTarget {
+    prepareMergeDraft(for: sourceLive)
+
+    if let preselectedTarget,
+       state.mergeBlockReason(source: sourceLive, target: preselectedTarget) == nil {
       selectedTargetId = preselectedTarget.id
-    } else if let dupId = candidate.duplicatePartnerId {
+    } else if let dupId = candidate.duplicatePartnerId,
+              let dupNote = state.notesById[dupId],
+              state.mergeBlockReason(source: sourceLive, target: dupNote) == nil {
       selectedTargetId = dupId
     } else {
       let first = PruningEngine.suggestedMergeTargets(
-        for: note,
+        for: sourceLive,
         duplicatePartnerId: candidate.duplicatePartnerId,
         in: state.notes,
         decisions: state.decisions,
-        limit: 1
-      ).first
+        limit: 8
+      ).first { t in
+        guard let targetNote = state.notesById[t.noteId] else { return false }
+        return state.mergeBlockReason(source: sourceLive, target: targetNote) == nil
+      }
       selectedTargetId = first?.noteId
     }
   }
@@ -1452,6 +1638,9 @@ struct QueueView: View {
     mergeSearch = ""
     selectedTargetId = nil
     mergeMarkdownDraft = ""
+    mergeDraftAutoText = ""
+    mergeDraftSourceId = nil
+    mergeTextEditedByUser = false
     mergeWinnerId = nil
     expandedCardIds = []
     showMergeTextEditor = false

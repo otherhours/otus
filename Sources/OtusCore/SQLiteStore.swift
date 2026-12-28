@@ -1,4 +1,5 @@
 import Foundation
+import os
 import SQLite3
 
 private let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
@@ -22,6 +23,11 @@ public enum StorageError: Error, LocalizedError {
 /// Zero-dependency SQLite3 persistence for Otus's local Capacities mirror,
 /// note decisions (Kept / Needs Rework / Merged / Trashed), and Pending Changes.
 public final class SQLiteStore {
+  public static let currentSchemaVersion = 6
+  private static let logger = Logger(subsystem: "com.otherhours.otus", category: "sqlite")
+
+  private let lock = NSRecursiveLock()
+  private var transactionDepth = 0
   private var db: OpaquePointer?
   public let databaseURL: URL?
 
@@ -41,18 +47,63 @@ public final class SQLiteStore {
       let legacyDir = base.appendingPathComponent("Winnow", isDirectory: true)
       let legacyDB = legacyDir.appendingPathComponent("winnow.sqlite")
       if fm.fileExists(atPath: legacyDB.path) {
-        try? fm.copyItem(at: legacyDB, to: target)
-        for suffix in ["-wal", "-shm"] {
-          let srcSidecar = legacyDir.appendingPathComponent("winnow.sqlite\(suffix)")
-          let dstSidecar = dir.appendingPathComponent("otus.sqlite\(suffix)")
-          if fm.fileExists(atPath: srcSidecar.path) && !fm.fileExists(atPath: dstSidecar.path) {
-            try? fm.copyItem(at: srcSidecar, to: dstSidecar)
-          }
-        }
+        try? copySQLiteDatabaseSafely(from: legacyDB, to: target)
       }
     }
 
     return target
+  }
+
+  private static func copySQLiteDatabaseSafely(from sourceURL: URL, to destinationURL: URL) throws {
+    let fm = FileManager.default
+    let tempURL = destinationURL
+      .deletingLastPathComponent()
+      .appendingPathComponent(".otus-migrate-\(UUID().uuidString).sqlite")
+    defer {
+      for suffix in ["", "-wal", "-shm"] {
+        let path = tempURL.path + suffix
+        if fm.fileExists(atPath: path) {
+          try? fm.removeItem(atPath: path)
+        }
+      }
+    }
+
+    var srcHandle: OpaquePointer?
+    let srcRC = sqlite3_open_v2(sourceURL.path, &srcHandle, SQLITE_OPEN_READONLY, nil)
+    guard srcRC == SQLITE_OK, let srcHandle else {
+      if let srcHandle { sqlite3_close(srcHandle) }
+      throw StorageError.openFailed("Failed to open legacy database for migration.")
+    }
+    defer { sqlite3_close(srcHandle) }
+    sqlite3_busy_timeout(srcHandle, 5000)
+
+    var dstHandle: OpaquePointer?
+    let dstRC = sqlite3_open_v2(
+      tempURL.path,
+      &dstHandle,
+      SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE,
+      nil
+    )
+    guard dstRC == SQLITE_OK, let dstHandle else {
+      if let dstHandle { sqlite3_close(dstHandle) }
+      throw StorageError.openFailed("Failed to open temporary migration database.")
+    }
+
+    guard let backup = sqlite3_backup_init(dstHandle, "main", srcHandle, "main") else {
+      let msg = String(cString: sqlite3_errmsg(dstHandle))
+      sqlite3_close(dstHandle)
+      throw StorageError.executeFailed("Legacy backup init failed: \(msg)")
+    }
+    let stepRC = sqlite3_backup_step(backup, -1)
+    let finishRC = sqlite3_backup_finish(backup)
+    let closeRC = sqlite3_close(dstHandle)
+
+    guard stepRC == SQLITE_DONE, finishRC == SQLITE_OK, closeRC == SQLITE_OK else {
+      throw StorageError.executeFailed("Legacy backup failed (step=\(stepRC), finish=\(finishRC), close=\(closeRC)).")
+    }
+
+    guard !fm.fileExists(atPath: destinationURL.path) else { return }
+    try fm.moveItem(at: tempURL, to: destinationURL)
   }
 
   public init(url: URL?) throws {
@@ -71,6 +122,7 @@ public final class SQLiteStore {
       throw StorageError.openFailed(msg)
     }
     self.db = handle
+    sqlite3_busy_timeout(handle, 5000)
     try exec("PRAGMA foreign_keys = ON;")
     if url != nil {
       try exec("PRAGMA journal_mode = WAL;")
@@ -84,13 +136,72 @@ public final class SQLiteStore {
     }
   }
 
+  public func inTransaction<T>(_ body: () throws -> T) throws -> T {
+    lock.lock()
+    defer { lock.unlock() }
+    let depth = transactionDepth
+    let savepointName = "otus_sp_\(depth)"
+    if depth == 0 {
+      try exec("BEGIN IMMEDIATE TRANSACTION;")
+    } else {
+      try exec("SAVEPOINT \(savepointName);")
+    }
+    transactionDepth = depth + 1
+    do {
+      let result = try body()
+      transactionDepth = depth
+      if depth == 0 {
+        try exec("COMMIT;")
+      } else {
+        try exec("RELEASE SAVEPOINT \(savepointName);")
+      }
+      return result
+    } catch {
+      transactionDepth = depth
+      if depth == 0 {
+        try? exec("ROLLBACK;")
+      } else {
+        try? exec("ROLLBACK TO SAVEPOINT \(savepointName);")
+        try? exec("RELEASE SAVEPOINT \(savepointName);")
+      }
+      throw error
+    }
+  }
+
+  private func columnExists(table: String, column: String) throws -> Bool {
+    var exists = false
+    try queryEach("PRAGMA table_info(\(table));") { stmt in
+      if textCol(stmt, 1) == column {
+        exists = true
+      }
+    }
+    return exists
+  }
+
   private func migrate() throws {
+    lock.lock()
+    defer { lock.unlock() }
+
     try exec("""
     CREATE TABLE IF NOT EXISTS schema_meta (
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL
     );
+    """)
 
+    var existingVersion = 0
+    try queryEach("SELECT value FROM schema_meta WHERE key = 'schema_version' LIMIT 1;") { stmt in
+      if let raw = textCol(stmt, 0), let parsed = Int(raw) {
+        existingVersion = parsed
+      }
+    }
+    if existingVersion > Self.currentSchemaVersion {
+      throw StorageError.executeFailed(
+        "Database schema version \(existingVersion) is newer than supported version \(Self.currentSchemaVersion)."
+      )
+    }
+
+    try exec("""
     -- Local Capacities SQLite Mirror (preserved across schema upgrades)
     CREATE TABLE IF NOT EXISTS capacities_space (
       id TEXT PRIMARY KEY,
@@ -123,6 +234,8 @@ public final class SQLiteStore {
       task_status TEXT,
       body_markdown TEXT NOT NULL DEFAULT '',
       body_hydrated INTEGER NOT NULL DEFAULT 0,
+      links_hydrated INTEGER NOT NULL DEFAULT 0,
+      body_stale INTEGER NOT NULL DEFAULT 0,
       outbound_links_json TEXT NOT NULL DEFAULT '[]',
       inbound_links_json TEXT NOT NULL DEFAULT '[]',
       word_count INTEGER NOT NULL DEFAULT 0,
@@ -142,7 +255,8 @@ public final class SQLiteStore {
       detail TEXT NOT NULL DEFAULT '',
       target_note_id TEXT,
       decided_day TEXT NOT NULL,
-      updated_at TEXT NOT NULL
+      updated_at TEXT NOT NULL,
+      space_id TEXT
     );
 
     -- Pending Capacities Changes (Trash, Merge-Append + Trash pair, Append Section, Create Hub)
@@ -161,7 +275,8 @@ public final class SQLiteStore {
       created_day TEXT NOT NULL,
       status TEXT NOT NULL,
       synced_day TEXT,
-      last_error TEXT
+      last_error TEXT,
+      space_id TEXT
     );
 
     CREATE INDEX IF NOT EXISTS idx_pending_status ON pending_actions(status, created_day DESC);
@@ -195,35 +310,87 @@ public final class SQLiteStore {
     CREATE INDEX IF NOT EXISTS idx_proposals_status ON cursor_proposals(status, created_day DESC);
     """)
 
-    var hasTargetStructureId = false
-    try queryEach("PRAGMA table_info(pending_actions);") { stmt in
-      if textCol(stmt, 1) == "target_structure_id" {
-        hasTargetStructureId = true
-      }
-    }
-    if !hasTargetStructureId {
+    // v4 -> v5 column migration
+    if !(try columnExists(table: "pending_actions", column: "target_structure_id")) {
       try exec("ALTER TABLE pending_actions ADD COLUMN target_structure_id TEXT;")
     }
 
-    try setMeta(key: "schema_version", value: "5")
+    // v5 -> v6 column migrations
+    if !(try columnExists(table: "capacities_objects", column: "links_hydrated")) {
+      try exec("ALTER TABLE capacities_objects ADD COLUMN links_hydrated INTEGER NOT NULL DEFAULT 0;")
+    }
+    if !(try columnExists(table: "capacities_objects", column: "body_stale")) {
+      try exec("ALTER TABLE capacities_objects ADD COLUMN body_stale INTEGER NOT NULL DEFAULT 0;")
+    }
+    if !(try columnExists(table: "note_decisions", column: "space_id")) {
+      try exec("ALTER TABLE note_decisions ADD COLUMN space_id TEXT;")
+    }
+    if !(try columnExists(table: "pending_actions", column: "space_id")) {
+      try exec("ALTER TABLE pending_actions ADD COLUMN space_id TEXT;")
+    }
+
+    // Backfill legacy NULL space_id rows from the single existing space, if present
+    if existingVersion < Self.currentSchemaVersion {
+      var existingSpaceId: String? = nil
+      try queryEach("SELECT id FROM capacities_space LIMIT 1;") { stmt in
+        existingSpaceId = textCol(stmt, 0)
+      }
+      if let existingSpaceId, !existingSpaceId.isEmpty {
+        try execute(
+          "UPDATE note_decisions SET space_id = ? WHERE space_id IS NULL;",
+          bindings: [.text(existingSpaceId)]
+        )
+        try execute(
+          "UPDATE pending_actions SET space_id = ? WHERE space_id IS NULL;",
+          bindings: [.text(existingSpaceId)]
+        )
+      }
+    }
+
+    var hasDuplicateActivePending = false
+    try queryEach("""
+      SELECT 1 FROM pending_actions
+      WHERE status = 'pending' AND kind IN ('merge_append', 'trash')
+      GROUP BY source_note_id, kind
+      HAVING COUNT(*) > 1
+      LIMIT 1;
+    """) { _ in
+      hasDuplicateActivePending = true
+    }
+
+    if hasDuplicateActivePending {
+      Self.logger.warning("Skipping unique index idx_pending_active_source because legacy duplicate pending actions exist.")
+    } else {
+      try exec("""
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_pending_active_source
+        ON pending_actions(source_note_id, kind)
+        WHERE status = 'pending' AND kind IN ('merge_append', 'trash');
+      """)
+    }
+
+    try setMeta(key: "schema_version", value: "\(Self.currentSchemaVersion)")
   }
 
   // MARK: - Capacities Local Mirror
 
   public func saveSpace(_ space: CapacitiesSpace) throws {
-    try exec("DELETE FROM capacities_space;")
-    try execute(
-      "INSERT INTO capacities_space (id, title, last_full_sync_iso, last_delta_sync_iso) VALUES (?, ?, ?, ?);",
-      bindings: [
-        .text(space.id),
-        .text(space.title),
-        .optionalText(space.lastFullSyncISO),
-        .optionalText(space.lastDeltaSyncISO),
-      ]
-    )
+    try inTransaction {
+      try exec("DELETE FROM capacities_space;")
+      try execute(
+        "INSERT INTO capacities_space (id, title, last_full_sync_iso, last_delta_sync_iso) VALUES (?, ?, ?, ?);",
+        bindings: [
+          .text(space.id),
+          .text(space.title),
+          .optionalText(space.lastFullSyncISO),
+          .optionalText(space.lastDeltaSyncISO),
+        ]
+      )
+    }
   }
 
   public func loadSpace() throws -> CapacitiesSpace? {
+    lock.lock()
+    defer { lock.unlock() }
     var result: CapacitiesSpace? = nil
     try queryEach("SELECT id, title, last_full_sync_iso, last_delta_sync_iso FROM capacities_space LIMIT 1;") { stmt in
       result = CapacitiesSpace(
@@ -237,31 +404,30 @@ public final class SQLiteStore {
   }
 
   public func saveStructures(_ structures: [CapacitiesStructure]) throws {
-    try exec("BEGIN TRANSACTION;")
-    do {
+    try inTransaction {
+      let encoder = JSONEncoder()
       try exec("DELETE FROM capacities_structures;")
       for s in structures {
-        let colJSON = (try? String(data: JSONEncoder().encode(s.collections), encoding: .utf8)) ?? "[]"
+        let colJSON = (try? String(data: encoder.encode(s.collections), encoding: .utf8)) ?? "[]"
         try execute(
           "INSERT INTO capacities_structures (id, title, plural_name, collections_json) VALUES (?, ?, ?, ?);",
           bindings: [.text(s.id), .text(s.title), .text(s.pluralName), .text(colJSON)]
         )
       }
-      try exec("COMMIT;")
-    } catch {
-      try? exec("ROLLBACK;")
-      throw error
     }
   }
 
   public func loadStructures() throws -> [CapacitiesStructure] {
+    lock.lock()
+    defer { lock.unlock() }
+    let decoder = JSONDecoder()
     var list: [CapacitiesStructure] = []
     try queryEach("SELECT id, title, plural_name, collections_json FROM capacities_structures;") { stmt in
       let id = textCol(stmt, 0) ?? ""
       let title = textCol(stmt, 1) ?? id
       let plural = textCol(stmt, 2) ?? title
       let colJSON = textCol(stmt, 3) ?? "[]"
-      let cols = (colJSON.data(using: .utf8).flatMap { try? JSONDecoder().decode([CapacitiesCollectionRef].self, from: $0) }) ?? []
+      let cols = (colJSON.data(using: .utf8).flatMap { try? decoder.decode([CapacitiesCollectionRef].self, from: $0) }) ?? []
       list.append(CapacitiesStructure(id: id, title: title, pluralName: plural, collections: cols))
     }
     return list
@@ -271,8 +437,9 @@ public final class SQLiteStore {
     _ items: [(summary: CapacitiesObjectSummary, objectType: String, collections: [String])],
     invalidateBodies: Bool = false
   ) throws {
-    try exec("BEGIN TRANSACTION;")
-    do {
+    try inTransaction {
+      let encoder = JSONEncoder()
+      let invalidateInt: Int64 = invalidateBodies ? 1 : 0
       let sql = """
       INSERT INTO capacities_objects (
         id, structure_id, object_type, title, collections_json, is_deleted
@@ -286,23 +453,23 @@ public final class SQLiteStore {
           ELSE capacities_objects.collections_json
         END,
         body_hydrated = CASE WHEN ? = 1 THEN 0 ELSE capacities_objects.body_hydrated END,
+        links_hydrated = CASE WHEN ? = 1 THEN 0 ELSE capacities_objects.links_hydrated END,
+        body_stale = CASE WHEN ? = 1 THEN 1 ELSE capacities_objects.body_stale END,
         is_deleted = 0;
       """
       for entry in items {
-        let colJSON = (try? String(data: JSONEncoder().encode(entry.collections), encoding: .utf8)) ?? "[]"
+        let colJSON = (try? String(data: encoder.encode(entry.collections), encoding: .utf8)) ?? "[]"
         try execute(sql, bindings: [
           .text(entry.summary.id),
           .text(entry.summary.structureId),
           .text(entry.objectType),
           .text(entry.summary.title),
           .text(colJSON),
-          .int(invalidateBodies ? 1 : 0),
+          .int(invalidateInt),
+          .int(invalidateInt),
+          .int(invalidateInt),
         ])
       }
-      try exec("COMMIT;")
-    } catch {
-      try? exec("ROLLBACK;")
-      throw error
     }
   }
 
@@ -312,9 +479,11 @@ public final class SQLiteStore {
     objectType: String,
     fallbackTitle: String,
     rawMarkdown: String,
-    inboundLinkIds: [String],
+    inboundLinkIds: [String]?,
     outboundLinkIds: [String]
   ) throws {
+    lock.lock()
+    defer { lock.unlock() }
     let parsed = MarkdownParser.parse(rawMarkdown)
     let fm = parsed.frontmatter
     let title = (fm["title"]?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
@@ -334,17 +503,20 @@ public final class SQLiteStore {
       }
     }
 
-    let tagsJSON = (try? String(data: JSONEncoder().encode(parsed.tags), encoding: .utf8)) ?? "[]"
-    let inJSON = (try? String(data: JSONEncoder().encode(inboundLinkIds), encoding: .utf8)) ?? "[]"
-    let outJSON = (try? String(data: JSONEncoder().encode(outboundLinkIds), encoding: .utf8)) ?? "[]"
+    let encoder = JSONEncoder()
+    let hasInboundLinks: Int64 = inboundLinkIds != nil ? 1 : 0
+    let tagsJSON = (try? String(data: encoder.encode(parsed.tags), encoding: .utf8)) ?? "[]"
+    let inJSON = (try? String(data: encoder.encode(inboundLinkIds ?? []), encoding: .utf8)) ?? "[]"
+    let outJSON = (try? String(data: encoder.encode(outboundLinkIds), encoding: .utf8)) ?? "[]"
 
     let sql = """
     INSERT INTO capacities_objects (
       id, structure_id, object_type, title, created_day, updated_day, last_updated_iso,
       tags_json, external_url, domain, description_text, reviewed, task_status,
-      body_markdown, body_hydrated, outbound_links_json, inbound_links_json,
+      body_markdown, body_hydrated, links_hydrated, body_stale,
+      outbound_links_json, inbound_links_json,
       word_count, excerpt, is_deleted
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, 0)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 0, ?, ?, ?, ?, 0)
     ON CONFLICT(id) DO UPDATE SET
       structure_id = excluded.structure_id,
       object_type = excluded.object_type,
@@ -360,11 +532,13 @@ public final class SQLiteStore {
       task_status = excluded.task_status,
       body_markdown = excluded.body_markdown,
       body_hydrated = 1,
+      links_hydrated = CASE WHEN ? = 1 THEN 1 ELSE capacities_objects.links_hydrated END,
+      body_stale = 0,
       outbound_links_json = excluded.outbound_links_json,
-      inbound_links_json = excluded.inbound_links_json,
+      inbound_links_json = CASE WHEN ? = 1 THEN excluded.inbound_links_json ELSE capacities_objects.inbound_links_json END,
       word_count = excluded.word_count,
-      excerpt = excluded.excerpt,
-      is_deleted = 0;
+      excerpt = excluded.excerpt
+    WHERE capacities_objects.is_deleted = 0;
     """
 
     try execute(sql, bindings: [
@@ -382,59 +556,71 @@ public final class SQLiteStore {
       .optionalInt(reviewedInt),
       .optionalText(fm["status"]),
       .text(parsed.body),
+      .int(hasInboundLinks),
       .text(outJSON),
       .text(inJSON),
       .int(Int64(parsed.wordCount)),
       .text(parsed.excerpt),
+      .int(hasInboundLinks),
+      .int(hasInboundLinks),
     ])
   }
 
   /// Fast offline accelerator: attaches Markdown bodies, dates, tags, links, and collections
   /// from a local Capacities backup folder/ZIP onto matching API-synced object UUIDs.
+  /// Requires an unambiguous `objectType|title` match and never overwrites delta-invalidated notes.
   @discardableResult
   public func seedBodiesFromBackupNotes(_ backupNotes: [VaultNote]) throws -> Int {
+    lock.lock()
+    defer { lock.unlock() }
     let cached = try loadCachedNotes()
     guard !cached.isEmpty else { return 0 }
 
     var cachedByKey: [String: [VaultNote]] = [:]
-    var cachedByTitle: [String: [VaultNote]] = [:]
     for n in cached {
       let normTitle = n.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
       cachedByKey["\(n.objectType.lowercased())|\(normTitle)", default: []].append(n)
-      cachedByTitle[normTitle, default: []].append(n)
+    }
+
+    var backupCountByKey: [String: Int] = [:]
+    for b in backupNotes {
+      let normTitle = b.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      backupCountByKey["\(b.objectType.lowercased())|\(normTitle)", default: 0] += 1
     }
 
     // Build backup-ID -> Capacities-UUID map so backup link graphs carry over too!
     var matchedTargets: [(backup: VaultNote, uuid: String)] = []
+    var seenUUIDs = Set<String>()
     var backupIdToUUID: [String: String] = [:]
 
     for b in backupNotes {
       let normTitle = b.title.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
       let key = "\(b.objectType.lowercased())|\(normTitle)"
-      let target: VaultNote?
-      if let exact = cachedByKey[key], exact.count == 1 {
-        target = exact[0]
-      } else if let byTitle = cachedByTitle[normTitle], byTitle.count == 1 {
-        target = byTitle[0]
-      } else {
-        target = nil
+      guard backupCountByKey[key] == 1,
+            let exact = cachedByKey[key],
+            exact.count == 1 else {
+        continue
       }
-      if let target {
-        matchedTargets.append((b, target.id))
-        backupIdToUUID[b.id] = target.id
-      }
+      let target = exact[0]
+      guard seenUUIDs.insert(target.id).inserted else { continue }
+      matchedTargets.append((b, target.id))
+      backupIdToUUID[b.id] = target.id
     }
 
-    try exec("BEGIN TRANSACTION;")
-    do {
+    guard !matchedTargets.isEmpty else { return 0 }
+
+    var updatedCount = 0
+    try inTransaction {
+      guard let db else { throw StorageError.openFailed("Closed database") }
+      let encoder = JSONEncoder()
       for pair in matchedTargets {
         let b = pair.backup
-        let tagsJSON = (try? String(data: JSONEncoder().encode(b.tags), encoding: .utf8)) ?? "[]"
-        let colsJSON = (try? String(data: JSONEncoder().encode(b.collections), encoding: .utf8)) ?? "[]"
+        let tagsJSON = (try? String(data: encoder.encode(b.tags), encoding: .utf8)) ?? "[]"
+        let colsJSON = (try? String(data: encoder.encode(b.collections), encoding: .utf8)) ?? "[]"
         let outUUIDs = b.outboundLinks.compactMap { backupIdToUUID[$0] }.sorted()
         let inUUIDs = b.inboundLinks.compactMap { backupIdToUUID[$0] }.sorted()
-        let outJSON = (try? String(data: JSONEncoder().encode(outUUIDs), encoding: .utf8)) ?? "[]"
-        let inJSON = (try? String(data: JSONEncoder().encode(inUUIDs), encoding: .utf8)) ?? "[]"
+        let outJSON = (try? String(data: encoder.encode(outUUIDs), encoding: .utf8)) ?? "[]"
+        let inJSON = (try? String(data: encoder.encode(inUUIDs), encoding: .utf8)) ?? "[]"
         let reviewedInt: Int64? = b.reviewed.map { $0 ? 1 : 0 }
 
         try execute("""
@@ -450,11 +636,13 @@ public final class SQLiteStore {
             task_status = COALESCE(?, task_status),
             body_markdown = ?,
             body_hydrated = 1,
+            body_stale = 0,
             outbound_links_json = CASE WHEN ? != '[]' THEN ? ELSE outbound_links_json END,
             inbound_links_json = CASE WHEN ? != '[]' THEN ? ELSE inbound_links_json END,
+            links_hydrated = CASE WHEN ? != '[]' THEN 1 ELSE links_hydrated END,
             word_count = ?,
             excerpt = ?
-          WHERE id = ? AND body_hydrated = 0;
+          WHERE id = ? AND body_hydrated = 0 AND body_stale = 0 AND body_markdown = '';
         """, bindings: [
           .optionalText(b.createdDay?.isoString),
           .optionalText(b.updatedDay?.isoString),
@@ -472,105 +660,258 @@ public final class SQLiteStore {
           .text(outJSON),
           .text(inJSON),
           .text(inJSON),
+          .text(inJSON),
           .int(Int64(b.wordCount)),
           .text(b.excerpt),
           .text(pair.uuid),
         ])
+        updatedCount += Int(sqlite3_changes(db))
       }
-      try exec("COMMIT;")
-    } catch {
-      try? exec("ROLLBACK;")
-      throw error
     }
-    return matchedTargets.count
+    return updatedCount
   }
 
   public func markCachedObjectDeleted(id: String) throws {
+    lock.lock()
+    defer { lock.unlock() }
     try execute("UPDATE capacities_objects SET is_deleted = 1 WHERE id = ?;", bindings: [.text(id)])
   }
 
-  public func invalidateCachedBody(id: String) throws {
-    try execute("UPDATE capacities_objects SET body_hydrated = 0 WHERE id = ?;", bindings: [.text(id)])
+  public func tombstoneObjectsNotIn(ids: Set<String>) throws {
+    try inTransaction {
+      if ids.isEmpty {
+        try exec("UPDATE capacities_objects SET is_deleted = 1 WHERE is_deleted = 0;")
+        return
+      }
+      var activeIds: [String] = []
+      try queryEach("SELECT id FROM capacities_objects WHERE is_deleted = 0;") { stmt in
+        if let id = textCol(stmt, 0) {
+          activeIds.append(id)
+        }
+      }
+      for id in activeIds where !ids.contains(id) {
+        try execute("UPDATE capacities_objects SET is_deleted = 1 WHERE id = ?;", bindings: [.text(id)])
+      }
+    }
   }
 
-  public func loadCachedNotes() throws -> [VaultNote] {
+  public func invalidateCachedBody(id: String) throws {
+    lock.lock()
+    defer { lock.unlock() }
+    try execute(
+      "UPDATE capacities_objects SET body_hydrated = 0, body_stale = 1 WHERE id = ?;",
+      bindings: [.text(id)]
+    )
+  }
+
+  public func loadCachedNote(id: String) throws -> VaultNote? {
+    lock.lock()
+    defer { lock.unlock() }
     let sql = """
     SELECT id, structure_id, object_type, title, created_day, updated_day, last_updated_iso,
            tags_json, collections_json, external_url, domain, description_text, reviewed,
            task_status, body_markdown, body_hydrated, outbound_links_json, inbound_links_json,
-           word_count, excerpt
+           word_count, excerpt, links_hydrated
+    FROM capacities_objects
+    WHERE id = ? AND is_deleted = 0
+    LIMIT 1;
+    """
+    let decoder = JSONDecoder()
+    var note: VaultNote? = nil
+    try queryEach(sql, bindings: [.text(id)]) { stmt in
+      note = self.decodeCachedNoteRow(stmt, decoder: decoder)
+    }
+    return note
+  }
+
+  public func loadCachedNotes() throws -> [VaultNote] {
+    lock.lock()
+    defer { lock.unlock() }
+    let sql = """
+    SELECT id, structure_id, object_type, title, created_day, updated_day, last_updated_iso,
+           tags_json, collections_json, external_url, domain, description_text, reviewed,
+           task_status, body_markdown, body_hydrated, outbound_links_json, inbound_links_json,
+           word_count, excerpt, links_hydrated
     FROM capacities_objects
     WHERE is_deleted = 0
     ORDER BY COALESCE(updated_day, created_day, '1970-01-01') ASC, title COLLATE NOCASE ASC;
     """
+    let decoder = JSONDecoder()
     var notes: [VaultNote] = []
     try queryEach(sql) { stmt in
-      let id = textCol(stmt, 0) ?? ""
-      let structureId = textCol(stmt, 1)
-      let objectType = textCol(stmt, 2) ?? "Page"
-      let title = textCol(stmt, 3) ?? "Untitled"
-      let createdDay = textCol(stmt, 4).flatMap(CalendarDay.init(isoString:))
-      let updatedDay = textCol(stmt, 5).flatMap(CalendarDay.init(isoString:))
-      let lastUpdatedISO = textCol(stmt, 6)
-      let tags = decodeStringArray(textCol(stmt, 7))
-      let collections = decodeStringArray(textCol(stmt, 8))
-      let extURL = textCol(stmt, 9)
-      let domain = textCol(stmt, 10)
-      let desc = textCol(stmt, 11)
-      let reviewed: Bool? = sqlite3_column_type(stmt, 12) == SQLITE_NULL ? nil : (sqlite3_column_int(stmt, 12) != 0)
-      let taskStatus = textCol(stmt, 13)
-      let body = textCol(stmt, 14) ?? ""
-      let hydrated = sqlite3_column_int(stmt, 15) != 0
-      let outbound = decodeStringArray(textCol(stmt, 16))
-      let inbound = decodeStringArray(textCol(stmt, 17))
-      let wordCount = Int(sqlite3_column_int(stmt, 18))
-      let excerpt = textCol(stmt, 19) ?? ""
-
-      notes.append(VaultNote(
-        id: id,
-        structureId: structureId,
-        relativePath: "\(objectType)/\(title)",
-        absoluteURL: nil,
-        title: title,
-        objectType: objectType,
-        bodyMarkdown: body,
-        hasLoadedBody: hydrated,
-        tags: tags,
-        collections: collections,
-        createdDay: createdDay,
-        updatedDay: updatedDay,
-        lastUpdatedISO: lastUpdatedISO,
-        reviewed: reviewed,
-        taskStatus: taskStatus,
-        externalURL: extURL,
-        domain: domain,
-        descriptionText: desc,
-        outboundLinks: outbound,
-        inboundLinks: inbound,
-        wordCount: wordCount,
-        excerpt: excerpt
-      ))
+      notes.append(self.decodeCachedNoteRow(stmt, decoder: decoder))
     }
     return notes
   }
 
+  private func decodeCachedNoteRow(_ stmt: OpaquePointer, decoder: JSONDecoder) -> VaultNote {
+    let id = textCol(stmt, 0) ?? ""
+    let structureId = textCol(stmt, 1)
+    let objectType = textCol(stmt, 2) ?? "Page"
+    let title = textCol(stmt, 3) ?? "Untitled"
+    let createdDay = textCol(stmt, 4).flatMap(CalendarDay.init(isoString:))
+    let updatedDay = textCol(stmt, 5).flatMap(CalendarDay.init(isoString:))
+    let lastUpdatedISO = textCol(stmt, 6)
+    let tags = decodeStringArray(textCol(stmt, 7), decoder: decoder)
+    let collections = decodeStringArray(textCol(stmt, 8), decoder: decoder)
+    let extURL = textCol(stmt, 9)
+    let domain = textCol(stmt, 10)
+    let desc = textCol(stmt, 11)
+    let reviewed: Bool? = sqlite3_column_type(stmt, 12) == SQLITE_NULL ? nil : (sqlite3_column_int(stmt, 12) != 0)
+    let taskStatus = textCol(stmt, 13)
+    let body = textCol(stmt, 14) ?? ""
+    let hydrated = sqlite3_column_int(stmt, 15) != 0
+    let outbound = decodeStringArray(textCol(stmt, 16), decoder: decoder)
+    let inbound = decodeStringArray(textCol(stmt, 17), decoder: decoder)
+    let wordCount = Int(sqlite3_column_int(stmt, 18))
+    let excerpt = textCol(stmt, 19) ?? ""
+    let linksHydrated = sqlite3_column_int(stmt, 20) != 0
+
+    return VaultNote(
+      id: id,
+      structureId: structureId,
+      relativePath: "\(objectType)/\(title)",
+      absoluteURL: nil,
+      title: title,
+      objectType: objectType,
+      bodyMarkdown: body,
+      hasLoadedBody: hydrated,
+      tags: tags,
+      collections: collections,
+      createdDay: createdDay,
+      updatedDay: updatedDay,
+      lastUpdatedISO: lastUpdatedISO,
+      reviewed: reviewed,
+      taskStatus: taskStatus,
+      externalURL: extURL,
+      domain: domain,
+      descriptionText: desc,
+      outboundLinks: outbound,
+      inboundLinks: inbound,
+      wordCount: wordCount,
+      excerpt: excerpt,
+      hasLoadedLinks: linksHydrated
+    )
+  }
+
   public func clearCapacitiesCache() throws {
-    try exec("""
-    DELETE FROM capacities_space;
-    DELETE FROM capacities_structures;
-    DELETE FROM capacities_objects;
-    """)
+    try inTransaction {
+      try exec("""
+      DELETE FROM capacities_space;
+      DELETE FROM capacities_structures;
+      DELETE FROM capacities_objects;
+      """)
+    }
+  }
+
+  // MARK: - Atomic Decisions & Pending Sync Transactions
+
+  public func commitMerge(
+    decision: NoteDecision,
+    mergeAction: PendingAction,
+    trashAction: PendingAction
+  ) throws {
+    try inTransaction {
+      try savePendingAction(mergeAction)
+      try savePendingAction(trashAction)
+      try saveDecision(decision)
+    }
+  }
+
+  public func commitTrash(
+    decision: NoteDecision,
+    trashAction: PendingAction
+  ) throws {
+    try inTransaction {
+      try savePendingAction(trashAction)
+      try saveDecision(decision)
+    }
+  }
+
+  public func discardPendingActions(
+    actionIds: [String],
+    clearDecisionForSourceNoteId: String?
+  ) throws {
+    try inTransaction {
+      for id in actionIds {
+        try deletePendingAction(id: id)
+      }
+      if let noteId = clearDecisionForSourceNoteId {
+        try deleteDecision(noteId: noteId)
+      }
+    }
+  }
+
+  public func restoreDecisionAndClearPending(
+    sourceNoteId: String,
+    deletePendingIds: [String]
+  ) throws {
+    try inTransaction {
+      try deleteDecision(noteId: sourceNoteId)
+      for id in deletePendingIds {
+        try deletePendingAction(id: id)
+      }
+    }
+  }
+
+  public func applyUndo(
+    noteId: String,
+    previousDecision: NoteDecision?,
+    deletePendingIds: [String],
+    recreatePendingActions: [PendingAction]
+  ) throws {
+    try inTransaction {
+      try restoreDecision(previousDecision, for: noteId)
+      for id in deletePendingIds {
+        try deletePendingAction(id: id)
+      }
+      for action in recreatePendingActions {
+        try savePendingAction(action)
+      }
+    }
+  }
+
+  public func clearDecisionsAndPending(forSpaceId spaceId: String?) throws {
+    try inTransaction {
+      if let spaceId {
+        try execute(
+          "DELETE FROM note_decisions WHERE space_id = ? OR space_id IS NULL;",
+          bindings: [.text(spaceId)]
+        )
+        try execute(
+          "DELETE FROM pending_actions WHERE space_id = ? OR space_id IS NULL;",
+          bindings: [.text(spaceId)]
+        )
+      } else {
+        try exec("DELETE FROM note_decisions;")
+        try exec("DELETE FROM pending_actions;")
+      }
+    }
   }
 
   // MARK: - Decisions (Kept / Needs Rework / Merged / Trashed)
 
-  public func loadDecisions() throws -> [String: NoteDecision] {
-    let sql = """
-    SELECT note_id, note_title, note_object_type, status, detail, target_note_id, decided_day
-    FROM note_decisions;
-    """
+  public func loadDecisions(forSpaceId spaceId: String? = nil) throws -> [String: NoteDecision] {
+    lock.lock()
+    defer { lock.unlock() }
+    let sql: String
+    let bindings: [Binding]
+    if let spaceId {
+      sql = """
+      SELECT note_id, note_title, note_object_type, status, detail, target_note_id, decided_day, space_id
+      FROM note_decisions
+      WHERE space_id = ? OR space_id IS NULL;
+      """
+      bindings = [.text(spaceId)]
+    } else {
+      sql = """
+      SELECT note_id, note_title, note_object_type, status, detail, target_note_id, decided_day, space_id
+      FROM note_decisions;
+      """
+      bindings = []
+    }
     var map: [String: NoteDecision] = [:]
-    try queryEach(sql) { stmt in
+    try queryEach(sql, bindings: bindings) { stmt in
       let noteId = textCol(stmt, 0) ?? ""
       let status = NoteDecisionStatus(rawValue: textCol(stmt, 3) ?? "") ?? .kept
       map[noteId] = NoteDecision(
@@ -580,17 +921,20 @@ public final class SQLiteStore {
         status: status,
         detail: textCol(stmt, 4) ?? "",
         targetNoteId: textCol(stmt, 5),
-        decidedDay: textCol(stmt, 6).flatMap(CalendarDay.init(isoString:)) ?? .today()
+        decidedDay: textCol(stmt, 6).flatMap(CalendarDay.init(isoString:)) ?? .today(),
+        spaceId: textCol(stmt, 7)
       )
     }
     return map
   }
 
   public func saveDecision(_ decision: NoteDecision) throws {
+    lock.lock()
+    defer { lock.unlock() }
     let sql = """
     INSERT INTO note_decisions (
-      note_id, note_title, note_object_type, status, detail, target_note_id, decided_day, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      note_id, note_title, note_object_type, status, detail, target_note_id, decided_day, updated_at, space_id
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(note_id) DO UPDATE SET
       note_title = excluded.note_title,
       note_object_type = excluded.note_object_type,
@@ -598,7 +942,8 @@ public final class SQLiteStore {
       detail = excluded.detail,
       target_note_id = excluded.target_note_id,
       decided_day = excluded.decided_day,
-      updated_at = excluded.updated_at;
+      updated_at = excluded.updated_at,
+      space_id = COALESCE(excluded.space_id, note_decisions.space_id);
     """
     try execute(sql, bindings: [
       .text(decision.noteId),
@@ -609,14 +954,19 @@ public final class SQLiteStore {
       .optionalText(decision.targetNoteId),
       .text(decision.decidedDay.isoString),
       .text(ISO8601DateFormatter().string(from: Date())),
+      .optionalText(decision.spaceId),
     ])
   }
 
   public func deleteDecision(noteId: String) throws {
+    lock.lock()
+    defer { lock.unlock() }
     try execute("DELETE FROM note_decisions WHERE note_id = ?;", bindings: [.text(noteId)])
   }
 
   public func restoreDecision(_ previous: NoteDecision?, for noteId: String) throws {
+    lock.lock()
+    defer { lock.unlock() }
     if let previous {
       try saveDecision(previous)
     } else {
@@ -626,52 +976,104 @@ public final class SQLiteStore {
 
   // MARK: - Pending Changes (Merge, Append Section, Create Hub & Trash Queue)
 
-  public func loadPendingActions() throws -> [PendingAction] {
+  public func loadPendingAction(id: String) throws -> PendingAction? {
+    lock.lock()
+    defer { lock.unlock() }
     let sql = """
     SELECT id, kind, pair_group_id, source_note_id, source_title, source_object_type,
            target_note_id, target_title, target_object_type, append_markdown,
-           created_day, status, synced_day, last_error, target_structure_id
+           created_day, status, synced_day, last_error, target_structure_id, space_id
     FROM pending_actions
-    ORDER BY created_day DESC, rowid DESC;
+    WHERE id = ?
+    LIMIT 1;
     """
+    var result: PendingAction? = nil
+    try queryEach(sql, bindings: [.text(id)]) { stmt in
+      result = self.decodePendingActionRow(stmt)
+    }
+    return result
+  }
+
+  public func loadPendingActions(forSpaceId spaceId: String? = nil) throws -> [PendingAction] {
+    lock.lock()
+    defer { lock.unlock() }
+    let sql: String
+    let bindings: [Binding]
+    if let spaceId {
+      sql = """
+      SELECT id, kind, pair_group_id, source_note_id, source_title, source_object_type,
+             target_note_id, target_title, target_object_type, append_markdown,
+             created_day, status, synced_day, last_error, target_structure_id, space_id
+      FROM pending_actions
+      WHERE space_id = ? OR space_id IS NULL
+      ORDER BY created_day DESC, rowid DESC;
+      """
+      bindings = [.text(spaceId)]
+    } else {
+      sql = """
+      SELECT id, kind, pair_group_id, source_note_id, source_title, source_object_type,
+             target_note_id, target_title, target_object_type, append_markdown,
+             created_day, status, synced_day, last_error, target_structure_id, space_id
+      FROM pending_actions
+      ORDER BY created_day DESC, rowid DESC;
+      """
+      bindings = []
+    }
     var list: [PendingAction] = []
-    try queryEach(sql) { stmt in
-      let kind = PendingActionKind(rawValue: textCol(stmt, 1) ?? "") ?? .trash
-      let status = PendingActionStatus(rawValue: textCol(stmt, 11) ?? "") ?? .pending
-      list.append(PendingAction(
-        id: textCol(stmt, 0) ?? UUID().uuidString,
-        kind: kind,
-        pairGroupId: textCol(stmt, 2),
-        sourceNoteId: textCol(stmt, 3) ?? "",
-        sourceTitle: textCol(stmt, 4) ?? "",
-        sourceObjectType: textCol(stmt, 5) ?? "Page",
-        targetNoteId: textCol(stmt, 6),
-        targetTitle: textCol(stmt, 7),
-        targetObjectType: textCol(stmt, 8),
-        appendMarkdown: textCol(stmt, 9) ?? "",
-        createdDay: textCol(stmt, 10).flatMap(CalendarDay.init(isoString:)) ?? .today(),
-        status: status,
-        syncedDay: textCol(stmt, 12).flatMap(CalendarDay.init(isoString:)),
-        lastError: textCol(stmt, 13),
-        targetStructureId: textCol(stmt, 14)
-      ))
+    try queryEach(sql, bindings: bindings) { stmt in
+      list.append(self.decodePendingActionRow(stmt))
     }
     return list
   }
 
+  private func decodePendingActionRow(_ stmt: OpaquePointer) -> PendingAction {
+    let kind = PendingActionKind(rawValue: textCol(stmt, 1) ?? "") ?? .trash
+    let status = PendingActionStatus(rawValue: textCol(stmt, 11) ?? "") ?? .pending
+    return PendingAction(
+      id: textCol(stmt, 0) ?? UUID().uuidString,
+      kind: kind,
+      pairGroupId: textCol(stmt, 2),
+      sourceNoteId: textCol(stmt, 3) ?? "",
+      sourceTitle: textCol(stmt, 4) ?? "",
+      sourceObjectType: textCol(stmt, 5) ?? "Page",
+      targetNoteId: textCol(stmt, 6),
+      targetTitle: textCol(stmt, 7),
+      targetObjectType: textCol(stmt, 8),
+      appendMarkdown: textCol(stmt, 9) ?? "",
+      createdDay: textCol(stmt, 10).flatMap(CalendarDay.init(isoString:)) ?? .today(),
+      status: status,
+      syncedDay: textCol(stmt, 12).flatMap(CalendarDay.init(isoString:)),
+      lastError: textCol(stmt, 13),
+      targetStructureId: textCol(stmt, 14),
+      spaceId: textCol(stmt, 15)
+    )
+  }
+
   public func savePendingAction(_ action: PendingAction) throws {
+    lock.lock()
+    defer { lock.unlock() }
     let sql = """
     INSERT INTO pending_actions (
       id, kind, pair_group_id, source_note_id, source_title, source_object_type,
       target_note_id, target_title, target_object_type, append_markdown,
-      created_day, status, synced_day, last_error, target_structure_id
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      created_day, status, synced_day, last_error, target_structure_id, space_id
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
+      kind = excluded.kind,
+      pair_group_id = excluded.pair_group_id,
+      source_note_id = excluded.source_note_id,
+      source_title = excluded.source_title,
+      source_object_type = excluded.source_object_type,
+      target_note_id = excluded.target_note_id,
+      target_title = excluded.target_title,
+      target_object_type = excluded.target_object_type,
       append_markdown = excluded.append_markdown,
+      created_day = excluded.created_day,
       status = excluded.status,
       synced_day = excluded.synced_day,
       last_error = excluded.last_error,
-      target_structure_id = excluded.target_structure_id;
+      target_structure_id = excluded.target_structure_id,
+      space_id = COALESCE(excluded.space_id, pending_actions.space_id);
     """
     try execute(sql, bindings: [
       .text(action.id),
@@ -689,10 +1091,13 @@ public final class SQLiteStore {
       .optionalText(action.syncedDay?.isoString),
       .optionalText(action.lastError),
       .optionalText(action.targetStructureId),
+      .optionalText(action.spaceId),
     ])
   }
 
   public func markPendingActionSynced(id: String, on day: CalendarDay = .today()) throws {
+    lock.lock()
+    defer { lock.unlock() }
     try execute(
       "UPDATE pending_actions SET status = 'synced', synced_day = ?, last_error = NULL WHERE id = ?;",
       bindings: [.text(day.isoString), .text(id)]
@@ -700,6 +1105,8 @@ public final class SQLiteStore {
   }
 
   public func setPendingActionError(id: String, error: String) throws {
+    lock.lock()
+    defer { lock.unlock() }
     try execute(
       "UPDATE pending_actions SET last_error = ? WHERE id = ?;",
       bindings: [.text(error), .text(id)]
@@ -707,14 +1114,20 @@ public final class SQLiteStore {
   }
 
   public func deletePendingAction(id: String) throws {
+    lock.lock()
+    defer { lock.unlock() }
     try execute("DELETE FROM pending_actions WHERE id = ?;", bindings: [.text(id)])
   }
 
   public func deletePendingActions(inPairGroup pairGroupId: String) throws {
+    lock.lock()
+    defer { lock.unlock() }
     try execute("DELETE FROM pending_actions WHERE pair_group_id = ?;", bindings: [.text(pairGroupId)])
   }
 
   public func deletePendingActions(forSourceNote noteId: String) throws {
+    lock.lock()
+    defer { lock.unlock() }
     try execute(
       "DELETE FROM pending_actions WHERE source_note_id = ? AND status = 'pending';",
       bindings: [.text(noteId)]
@@ -724,6 +1137,8 @@ public final class SQLiteStore {
   // MARK: - Cursor Proposals Staging Inbox
 
   public func loadProposals() throws -> [ProposalRecord] {
+    lock.lock()
+    defer { lock.unlock() }
     let sql = """
     SELECT id, batch_id, kind, title, rationale,
            source_note_id, source_note_title, target_note_id, target_note_title,
@@ -767,6 +1182,8 @@ public final class SQLiteStore {
   }
 
   public func saveProposal(_ proposal: ProposalRecord) throws {
+    lock.lock()
+    defer { lock.unlock() }
     let nowISO = ISO8601DateFormatter().string(from: Date())
     try upsertProposal(proposal, updatedAtISO: nowISO)
   }
@@ -774,15 +1191,10 @@ public final class SQLiteStore {
   public func saveProposals(_ proposals: [ProposalRecord]) throws {
     guard !proposals.isEmpty else { return }
     let nowISO = ISO8601DateFormatter().string(from: Date())
-    try exec("BEGIN TRANSACTION;")
-    do {
+    try inTransaction {
       for proposal in proposals {
         try upsertProposal(proposal, updatedAtISO: nowISO)
       }
-      try exec("COMMIT;")
-    } catch {
-      try? exec("ROLLBACK;")
-      throw error
     }
   }
 
@@ -847,6 +1259,8 @@ public final class SQLiteStore {
   }
 
   public func updateProposalStatus(id: String, status: ProposalStatus, reviewedDay: CalendarDay?) throws {
+    lock.lock()
+    defer { lock.unlock() }
     try execute(
       "UPDATE cursor_proposals SET status = ?, reviewed_day = ?, updated_at = ? WHERE id = ?;",
       bindings: [
@@ -865,8 +1279,7 @@ public final class SQLiteStore {
     pendingActions: [PendingAction],
     decision: NoteDecision?
   ) throws {
-    try exec("BEGIN TRANSACTION;")
-    do {
+    try inTransaction {
       var currentStatus: String? = nil
       try queryEach(
         "SELECT status FROM cursor_proposals WHERE id = ? LIMIT 1;",
@@ -887,18 +1300,18 @@ public final class SQLiteStore {
         try saveDecision(decision)
       }
       try updateProposalStatus(id: proposalId, status: .approved, reviewedDay: reviewedDay)
-      try exec("COMMIT;")
-    } catch {
-      try? exec("ROLLBACK;")
-      throw error
     }
   }
 
   public func deleteProposal(id: String) throws {
+    lock.lock()
+    defer { lock.unlock() }
     try execute("DELETE FROM cursor_proposals WHERE id = ?;", bindings: [.text(id)])
   }
 
   public func deleteProposals(status: ProposalStatus) throws {
+    lock.lock()
+    defer { lock.unlock() }
     try execute("DELETE FROM cursor_proposals WHERE status = ?;", bindings: [.text(status.rawValue)])
   }
 
@@ -911,9 +1324,9 @@ public final class SQLiteStore {
     case optionalInt(Int64?)
   }
 
-  private func decodeJSON<T: Decodable>(_ type: T.Type, from raw: String?, fallback: T) -> T {
+  private func decodeJSON<T: Decodable>(_ type: T.Type, from raw: String?, fallback: T, decoder: JSONDecoder = JSONDecoder()) -> T {
     guard let raw, let data = raw.data(using: .utf8),
-          let decoded = try? JSONDecoder().decode(T.self, from: data) else {
+          let decoded = try? decoder.decode(T.self, from: data) else {
       return fallback
     }
     return decoded
@@ -923,8 +1336,8 @@ public final class SQLiteStore {
     (try? String(data: JSONEncoder().encode(value), encoding: .utf8)) ?? fallback
   }
 
-  private func decodeStringArray(_ raw: String?) -> [String] {
-    decodeJSON([String].self, from: raw, fallback: [])
+  private func decodeStringArray(_ raw: String?, decoder: JSONDecoder = JSONDecoder()) -> [String] {
+    decodeJSON([String].self, from: raw, fallback: [], decoder: decoder)
   }
 
   private func setMeta(key: String, value: String) throws {

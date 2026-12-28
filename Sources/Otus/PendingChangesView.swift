@@ -54,7 +54,7 @@ struct PendingChangesView: View {
               icon: "arrow.triangle.2.circlepath",
               keyHint: "⇧⌘S",
               tint: OtusPalette.mossFill,
-              disabled: state.isSyncingPending
+              disabled: state.isSyncingPending || state.vaultSource?.kind != .capacitiesAPI
             ) {
               state.showSyncConfirmation = true
             }
@@ -90,7 +90,12 @@ struct PendingChangesView: View {
   private func groupCard(_ group: PendingActionGroup) -> some View {
     let isExpanded = expandedGroupIds.contains(group.id)
     let hasPairedTrash = group.actions.contains(where: { $0.kind == .trash })
-    let style = badgeStyle(for: group.kind, hasPairedTrash: hasPairedTrash)
+    let isHalfSyncedMerge = group.appendSynced && !group.isSynced
+    let style = badgeStyle(
+      for: group.kind,
+      hasPairedTrash: hasPairedTrash,
+      isHalfSyncedMerge: isHalfSyncedMerge
+    )
 
     return VStack(alignment: .leading, spacing: 10) {
       HStack(spacing: 10) {
@@ -112,12 +117,14 @@ struct PendingChangesView: View {
               .font(OtusType.rowTitle)
               .lineLimit(1)
             Text(
-              hasPairedTrash
-                ? "Appends content to \(group.targetObjectType ?? "note"), then moves source to Trash."
-                : "Appends content to \(group.targetObjectType ?? "note") and keeps the source note."
+              isHalfSyncedMerge
+                ? "Text is already appended to \"\(group.targetTitle ?? "target")\". Retry Sync to finish moving the source note to Trash."
+                : (hasPairedTrash
+                  ? "Appends content to \(group.targetObjectType ?? "note"), then moves source to Trash."
+                  : "Appends content to \(group.targetObjectType ?? "note") and keeps the source note.")
             )
             .font(OtusType.meta)
-            .foregroundStyle(OtusPalette.mutedText)
+            .foregroundStyle(isHalfSyncedMerge ? OtusPalette.ochreText : OtusPalette.mutedText)
           case .appendSection:
             Text(group.targetTitle ?? group.sourceTitle)
               .font(OtusType.rowTitle)
@@ -161,18 +168,28 @@ struct PendingChangesView: View {
         }
 
         if !group.isSynced {
-          Button {
-            state.discardPendingGroup(group)
-          } label: {
-            Image(systemName: "xmark")
+          if isHalfSyncedMerge {
+            Image(systemName: "lock.fill")
               .font(.system(size: 11, weight: .semibold))
-              .foregroundStyle(OtusPalette.mutedText)
+              .foregroundStyle(OtusPalette.ochreText)
               .frame(width: 24, height: 24)
-              .background(Circle().fill(OtusPalette.subtleFill))
+              .background(Circle().fill(OtusPalette.ochreSoft))
+              .accessibilityLabel("Cannot cancel half-synced merge")
+              .help("Content was already appended to the target note. Retry Sync to finish Trash.")
+          } else {
+            Button {
+              state.discardPendingGroup(group)
+            } label: {
+              Image(systemName: "xmark")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(OtusPalette.mutedText)
+                .frame(width: 24, height: 24)
+                .background(Circle().fill(OtusPalette.subtleFill))
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Cancel pending change")
+            .help("Cancel and return note to Queue")
           }
-          .buttonStyle(.plain)
-          .accessibilityLabel("Cancel pending change")
-          .help("Cancel and return note to Queue")
         }
       }
 
@@ -204,8 +221,17 @@ struct PendingChangesView: View {
 
   private func badgeStyle(
     for kind: PendingActionKind,
-    hasPairedTrash: Bool
+    hasPairedTrash: Bool,
+    isHalfSyncedMerge: Bool
   ) -> (label: String, icon: String, fg: Color, bg: Color) {
+    if isHalfSyncedMerge {
+      return (
+        "Merged — Trash failed",
+        "exclamationmark.triangle",
+        OtusPalette.ochreText,
+        OtusPalette.ochreSoft
+      )
+    }
     switch kind {
     case .mergeAppend:
       return (

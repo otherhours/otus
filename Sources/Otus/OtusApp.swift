@@ -29,7 +29,11 @@ struct OtusApp: App {
           appState.showSyncConfirmation = true
         }
         .keyboardShortcut("s", modifiers: [.command, .shift])
-        .disabled(appState.pendingGroups.isEmpty || appState.isSyncingPending)
+        .disabled(
+          appState.pendingGroups.isEmpty
+            || appState.isSyncingPending
+            || appState.vaultSource?.kind != .capacitiesAPI
+        )
 
         Divider()
 

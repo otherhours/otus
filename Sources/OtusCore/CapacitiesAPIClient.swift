@@ -7,6 +7,7 @@ public enum CapacitiesAPIError: Error, LocalizedError, Equatable {
   case keychainError(OSStatus)
   case invalidURL
   case unauthorized
+  case forbidden(String)
   case rateLimited(retryAfterSeconds: Int)
   case notFound
   case httpError(statusCode: Int, detail: String)
@@ -23,6 +24,10 @@ public enum CapacitiesAPIError: Error, LocalizedError, Equatable {
       return "Could not construct Capacities API request URL."
     case .unauthorized:
       return "Capacities rejected the API token (401). Generate a fresh token in Capacities → Settings → Capacities API."
+    case .forbidden(let detail):
+      return detail.isEmpty
+        ? "Capacities denied access (403). Verify your API token has the required permissions."
+        : "Capacities denied access (403): \(detail)"
     case .rateLimited(let seconds):
       return "Capacities rate limit reached (429). Wait \(seconds)s and retry."
     case .notFound:
@@ -426,10 +431,15 @@ public final class CapacitiesAPIClient: Sendable {
 
     var attempt = 0
     while true {
+      try Task.checkCancellation()
       let data: Data
       let response: URLResponse
       do {
         (data, response) = try await session.data(for: req)
+      } catch is CancellationError {
+        throw CancellationError()
+      } catch let urlError as URLError where urlError.code == .cancelled {
+        throw CancellationError()
       } catch {
         throw CapacitiesAPIError.networkError(error.localizedDescription)
       }
@@ -441,14 +451,17 @@ public final class CapacitiesAPIClient: Sendable {
       switch http.statusCode {
       case 200..<300:
         return data
-      case 401, 403:
+      case 401:
         throw CapacitiesAPIError.unauthorized
+      case 403:
+        let detail = extractErrorDetail(from: data) ?? ""
+        throw CapacitiesAPIError.forbidden(detail)
       case 404:
         throw CapacitiesAPIError.notFound
       case 429:
-        let retryHeader = http.value(forHTTPHeaderField: "Retry-After").flatMap(Int.init)
-        let waitSec = min(65, max(2, retryHeader ?? (attempt == 0 ? 5 : 15)))
-        if attempt < 2 {
+        let retrySeconds = Self.parseRetryAfterSeconds(from: http.value(forHTTPHeaderField: "Retry-After"))
+        let waitSec = max(2, retrySeconds ?? (attempt == 0 ? 5 : 15))
+        if attempt < 2 && waitSec <= 65 {
           attempt += 1
           try await Task.sleep(for: .seconds(waitSec))
           continue
@@ -463,6 +476,35 @@ public final class CapacitiesAPIClient: Sendable {
         throw CapacitiesAPIError.httpError(statusCode: http.statusCode, detail: detail)
       }
     }
+  }
+
+  private static func parseRetryAfterSeconds(from header: String?) -> Int? {
+    guard let raw = header?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+      return nil
+    }
+    if let intVal = Int(raw) {
+      return max(0, intVal)
+    }
+    if let doubleVal = Double(raw) {
+      return max(0, Int(ceil(doubleVal)))
+    }
+    let formats = [
+      "EEE, dd MMM yyyy HH:mm:ss zzz",
+      "EEEE, dd-MMM-yy HH:mm:ss zzz",
+      "EEE MMM d HH:mm:ss yyyy",
+    ]
+    let locale = Locale(identifier: "en_US_POSIX")
+    let gmt = TimeZone(secondsFromGMT: 0)
+    for format in formats {
+      let df = DateFormatter()
+      df.locale = locale
+      df.timeZone = gmt
+      df.dateFormat = format
+      if let date = df.date(from: raw) {
+        return max(0, Int(ceil(date.timeIntervalSinceNow)))
+      }
+    }
+    return nil
   }
 
   private func extractErrorDetail(from data: Data) -> String? {

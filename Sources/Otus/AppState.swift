@@ -39,13 +39,22 @@ struct UndoSnapshot {
   let createdActionIds: [String]
   let restoredAsSkippedRemoved: Bool
   var extraDecisions: [(noteId: String, previousDecision: NoteDecision?)] = []
+  var recreatePendingActions: [PendingAction] = []
+  var decrementsSessionCount: Bool = true
 }
 
 @Observable
 @MainActor
 final class AppState {
-  private let store: SQLiteStore
+  private let persistentStore: SQLiteStore
+  private var store: SQLiteStore
+  private var isSampleMode: Bool = false
+  private var storeContextGeneration = UUID()
   private var warmCacheTask: Task<Void, Never>? = nil
+  private var warmCacheGeneration: UUID? = nil
+
+  // Persistent DB Warning (shown as a non-dismissible banner when disk SQLite fails to open)
+  var databaseFallbackWarning: String? = nil
 
   // Navigation & Sheets
   var selectedSection: OtusSection = .queue
@@ -63,7 +72,13 @@ final class AppState {
   var isWarmingCache: Bool = false
   var isExportingMirror: Bool = false
   var syncProgress: SyncProgress? = nil
+  var warmCacheProgress: SyncProgress? = nil
+  var activeProgress: SyncProgress? { syncProgress ?? warmCacheProgress }
   var hydratingNoteIds: Set<String> = []
+
+  var currentSpaceId: String? {
+    connectedSpace?.id ?? vaultSource?.spaceId
+  }
 
   // Local SQLite Mirror
   var vaultSource: VaultSource? = nil
@@ -83,6 +98,9 @@ final class AppState {
   var proposals: [ProposalRecord] = []
   var queue: [QueueCandidate] = []
   var filterCounts: [QueueFilter: Int] = [:]
+  var pinnedCandidateId: String? = nil
+  var isEditingQueueDraft: Bool = false
+  var hasPendingQueueResort: Bool = false
   var sessionReviewedCount: Int = 0
   var nextGoalThreshold: Int = 10
   var showSessionCompleteCard: Bool = false
@@ -118,16 +136,21 @@ final class AppState {
     allActions.filter { $0.status == .synced }
   }
 
+  private var allActionGroups: [PendingActionGroup] {
+    PendingSyncEngine.groupActions(allActions)
+  }
+
   var pendingGroups: [PendingActionGroup] {
-    PendingSyncEngine.groupActions(pendingActions)
+    allActionGroups.filter { !$0.isSynced }
   }
 
   var syncedGroups: [PendingActionGroup] {
-    PendingSyncEngine.groupActions(syncedActions)
+    allActionGroups.filter(\.isSynced)
   }
 
   var syncConfirmationMessage: String {
     var mergeWithTrash = 0
+    var halfSyncedMerge = 0
     var mergeAppendOnly = 0
     var appendCount = 0
     var createHubCount = 0
@@ -136,7 +159,9 @@ final class AppState {
     for group in pendingGroups {
       switch group.kind {
       case .mergeAppend:
-        if group.actions.contains(where: { $0.kind == .trash }) {
+        if group.appendSynced && !group.isSynced {
+          halfSyncedMerge += 1
+        } else if group.actions.contains(where: { $0.kind == .trash }) {
           mergeWithTrash += 1
         } else {
           mergeAppendOnly += 1
@@ -162,6 +187,9 @@ final class AppState {
     }
     if mergeWithTrash > 0 {
       parts.append("\(mergeWithTrash) merge\(mergeWithTrash == 1 ? "" : "s") will append text first, then move the old note to recoverable Capacities Trash")
+    }
+    if halfSyncedMerge > 0 {
+      parts.append("\(halfSyncedMerge) already-merged note\(halfSyncedMerge == 1 ? "" : "s") will finish moving to recoverable Capacities Trash (text was already appended)")
     }
     if trashOnlyCount > 0 {
       parts.append("\(trashOnlyCount) standalone note\(trashOnlyCount == 1 ? "" : "s") will move to recoverable Capacities Trash")
@@ -202,7 +230,11 @@ final class AppState {
   }
 
   var currentCandidate: QueueCandidate? {
-    queue.first
+    if let pinnedCandidateId,
+       let pinned = queue.first(where: { $0.id == pinnedCandidateId }) {
+      return pinned
+    }
+    return queue.first
   }
 
   var hydratedBodyCount: Int {
@@ -211,15 +243,20 @@ final class AppState {
 
   init() {
     var dbFallbackWarning: String? = nil
+    let initialStore: SQLiteStore
     do {
       let dbURL = try SQLiteStore.defaultDatabaseURL(appName: "Otus")
-      self.store = try SQLiteStore(url: dbURL)
+      initialStore = try SQLiteStore(url: dbURL)
     } catch {
       dbFallbackWarning = "Could not open local database — changes won't persist: \(error.localizedDescription)"
-      self.store = try! SQLiteStore(url: nil)
+      initialStore = try! SQLiteStore(url: nil)
     }
+    self.persistentStore = initialStore
+    self.store = initialStore
+    self.databaseFallbackWarning = dbFallbackWarning
 
     hasSavedToken = (KeychainTokenStore.loadToken() != nil)
+    connectedSpace = try? store.loadSpace()
     reloadState()
     resetGoalThresholdForCurrentCount()
     loadFromLocalSQLiteCache()
@@ -232,8 +269,9 @@ final class AppState {
 
   func reloadState() {
     do {
-      decisions = try store.loadDecisions()
-      allActions = try store.loadPendingActions()
+      let spaceId = isSampleMode ? nil : currentSpaceId
+      decisions = try store.loadDecisions(forSpaceId: spaceId)
+      allActions = try store.loadPendingActions(forSpaceId: spaceId)
       proposals = try store.loadProposals()
       rebuildQueue()
     } catch {
@@ -241,12 +279,25 @@ final class AppState {
     }
   }
 
-  func loadFromLocalSQLiteCache() {
+  func loadFromLocalSQLiteCache(
+    preserveOrder: Bool = false,
+    reloadDecisionsAndActions: Bool = false
+  ) {
+    guard !isSampleMode else { return }
     do {
       connectedSpace = try store.loadSpace()
       structures = try store.loadStructures()
+      if reloadDecisionsAndActions {
+        let spaceId = currentSpaceId
+        decisions = try store.loadDecisions(forSpaceId: spaceId)
+        allActions = try store.loadPendingActions(forSpaceId: spaceId)
+        proposals = try store.loadProposals()
+      }
       let cached = try store.loadCachedNotes()
       guard let space = connectedSpace, !cached.isEmpty else {
+        if reloadDecisionsAndActions {
+          rebuildQueue(preserveOrder: preserveOrder)
+        }
         return
       }
 
@@ -262,7 +313,7 @@ final class AppState {
       notes = cached
       notesById = Dictionary(uniqueKeysWithValues: cached.map { ($0.id, $0) })
       duplicates = VaultLoader.detectLikelyDuplicates(in: cached)
-      rebuildQueue()
+      rebuildQueue(preserveOrder: preserveOrder)
       hydrateUpcomingCandidates()
     } catch {
       showToast("Cache load error: \(error.localizedDescription)", warning: true)
@@ -271,11 +322,25 @@ final class AppState {
 
   func selectFilter(_ filter: QueueFilter) {
     selectedFilter = filter
-    rebuildQueue()
+    pinnedCandidateId = nil
+    rebuildQueue(preserveOrder: false)
     hydrateUpcomingCandidates()
   }
 
-  func rebuildQueue() {
+  func setEditingQueueDraft(_ editing: Bool) {
+    let wasEditing = isEditingQueueDraft
+    isEditingQueueDraft = editing
+    if wasEditing && !editing {
+      let pinnedNoLongerEligible = pinnedCandidateId.map {
+        decisions[$0] != nil || skippedIds.contains($0)
+      } ?? false
+      if hasPendingQueueResort || pinnedNoLongerEligible {
+        rebuildQueue(preserveOrder: false)
+      }
+    }
+  }
+
+  func rebuildQueue(preserveOrder: Bool = false) {
     filterCounts = PruningEngine.filterCounts(
       notes: notes,
       duplicates: duplicates,
@@ -283,7 +348,7 @@ final class AppState {
       skippedIds: skippedIds,
       today: .today()
     )
-    queue = PruningEngine.buildQueue(
+    let freshQueue = PruningEngine.buildQueue(
       notes: notes,
       duplicates: duplicates,
       decisions: decisions,
@@ -291,6 +356,49 @@ final class AppState {
       filter: selectedFilter,
       today: .today()
     )
+
+    if (preserveOrder || isEditingQueueDraft) && !queue.isEmpty {
+      let freshById = Dictionary(uniqueKeysWithValues: freshQueue.map { ($0.id, $0) })
+      var updatedOrder: [QueueCandidate] = []
+      var seen = Set<String>()
+      for existing in queue {
+        if let updated = freshById[existing.id] {
+          updatedOrder.append(updated)
+          seen.insert(existing.id)
+        } else if isEditingQueueDraft
+                    && existing.id == pinnedCandidateId
+                    && decisions[existing.id] == nil
+                    && !skippedIds.contains(existing.id) {
+          // Keep the actively-edited candidate pinned only while it remains undecided/unskipped.
+          let refreshedNote = notesById[existing.note.id] ?? existing.note
+          updatedOrder.append(QueueCandidate(
+            note: refreshedNote,
+            flag: existing.flag,
+            reason: existing.reason,
+            priorityScore: existing.priorityScore,
+            duplicatePartnerId: existing.duplicatePartnerId,
+            duplicatePartnerTitle: existing.duplicatePartnerTitle,
+            duplicateReason: existing.duplicateReason,
+            overlapPercent: existing.overlapPercent
+          ))
+          seen.insert(existing.id)
+        }
+      }
+      for item in freshQueue where !seen.contains(item.id) {
+        updatedOrder.append(item)
+      }
+      hasPendingQueueResort = updatedOrder.map(\.id) != freshQueue.map(\.id)
+      queue = updatedOrder
+    } else {
+      hasPendingQueueResort = false
+      queue = freshQueue
+    }
+
+    if let pinned = pinnedCandidateId, queue.contains(where: { $0.id == pinned }) {
+      // keep existing pin
+    } else {
+      pinnedCandidateId = queue.first?.id
+    }
   }
 
   func resetSkipped() {
@@ -329,7 +437,8 @@ final class AppState {
       noteObjectType: note.objectType,
       status: .kept,
       detail: "Worth keeping as-is",
-      decidedDay: today
+      decidedDay: today,
+      spaceId: currentSpaceId
     )
     do {
       try store.saveDecision(decision)
@@ -364,7 +473,8 @@ final class AppState {
       noteObjectType: first.objectType,
       status: .kept,
       detail: "Kept both (not a duplicate of \"\(second.title)\")",
-      decidedDay: today
+      decidedDay: today,
+      spaceId: currentSpaceId
     )
     let secondDecision = NoteDecision(
       noteId: second.id,
@@ -372,11 +482,14 @@ final class AppState {
       noteObjectType: second.objectType,
       status: .kept,
       detail: "Kept both (not a duplicate of \"\(first.title)\")",
-      decidedDay: today
+      decidedDay: today,
+      spaceId: currentSpaceId
     )
     do {
-      try store.saveDecision(firstDecision)
-      try store.saveDecision(secondDecision)
+      try store.inTransaction {
+        try store.saveDecision(firstDecision)
+        try store.saveDecision(secondDecision)
+      }
       decisions[first.id] = firstDecision
       decisions[second.id] = secondDecision
       sessionReviewedCount += 1
@@ -410,7 +523,8 @@ final class AppState {
       noteObjectType: note.objectType,
       status: .rework,
       detail: clean.isEmpty ? "Opened in Capacities to rework" : clean,
-      decidedDay: today
+      decidedDay: today,
+      spaceId: currentSpaceId
     )
     do {
       try store.saveDecision(decision)
@@ -439,55 +553,93 @@ final class AppState {
     }
   }
 
-  func queueMerge(source: VaultNote, into target: VaultNote, appendMarkdown: String) {
+  @discardableResult
+  func queueMerge(
+    source: VaultNote,
+    into target: VaultNote,
+    appendMarkdown: String,
+    allowUnhydrated: Bool = false
+  ) -> Bool {
+    if let reason = mergeBlockReason(source: source, target: target) {
+      showToast(reason, warning: true)
+      return false
+    }
+
+    let liveSource = notesById[source.id] ?? source
+    let liveTarget = notesById[target.id] ?? target
+
+    if !liveSource.hasLoadedBody && !allowUnhydrated {
+      hydrateNoteIfNeeded(liveSource.id, force: true)
+      showToast("Cannot merge until \"\(shortTitle(liveSource.title))\" text finishes loading.", warning: true)
+      return false
+    }
+
     let today = CalendarDay.today()
     let pairId = UUID().uuidString
     let cleanBody = appendMarkdown.trimmingCharacters(in: .whitespacesAndNewlines)
-    let finalMarkdown = cleanBody.isEmpty
-      ? PruningEngine.composeMergeMarkdown(source: source, day: today)
-      : cleanBody
+    let finalMarkdown: String
+    if cleanBody.isEmpty {
+      do {
+        finalMarkdown = try PruningEngine.composeMergeMarkdownChecked(
+          source: liveSource,
+          noteToKeep: "",
+          day: today,
+          allowUnhydrated: allowUnhydrated
+        )
+      } catch {
+        showToast(error.localizedDescription, warning: true)
+        return false
+      }
+    } else {
+      finalMarkdown = cleanBody
+    }
 
     let mergeAction = PendingAction(
       kind: .mergeAppend,
       pairGroupId: pairId,
-      sourceNoteId: source.id,
-      sourceTitle: source.title,
-      sourceObjectType: source.objectType,
-      targetNoteId: target.id,
-      targetTitle: target.title,
-      targetObjectType: target.objectType,
+      sourceNoteId: liveSource.id,
+      sourceTitle: liveSource.title,
+      sourceObjectType: liveSource.objectType,
+      targetNoteId: liveTarget.id,
+      targetTitle: liveTarget.title,
+      targetObjectType: liveTarget.objectType,
       appendMarkdown: finalMarkdown,
-      createdDay: today
+      createdDay: today,
+      spaceId: currentSpaceId
     )
     let trashAction = PendingAction(
       kind: .trash,
       pairGroupId: pairId,
-      sourceNoteId: source.id,
-      sourceTitle: source.title,
-      sourceObjectType: source.objectType,
-      targetNoteId: target.id,
-      targetTitle: target.title,
-      targetObjectType: target.objectType,
-      createdDay: today
+      sourceNoteId: liveSource.id,
+      sourceTitle: liveSource.title,
+      sourceObjectType: liveSource.objectType,
+      targetNoteId: liveTarget.id,
+      targetTitle: liveTarget.title,
+      targetObjectType: liveTarget.objectType,
+      createdDay: today,
+      spaceId: currentSpaceId
     )
 
-    let prev = decisions[source.id]
+    let prev = decisions[liveSource.id]
     let decision = NoteDecision(
-      noteId: source.id,
-      noteTitle: source.title,
-      noteObjectType: source.objectType,
+      noteId: liveSource.id,
+      noteTitle: liveSource.title,
+      noteObjectType: liveSource.objectType,
       status: .merged,
-      detail: "Merged into \"\(target.title)\"",
-      targetNoteId: target.id,
-      decidedDay: today
+      detail: "Merged into \"\(liveTarget.title)\"",
+      targetNoteId: liveTarget.id,
+      decidedDay: today,
+      spaceId: currentSpaceId
     )
 
     do {
-      try store.savePendingAction(mergeAction)
-      try store.savePendingAction(trashAction)
-      try store.saveDecision(decision)
-      decisions[source.id] = decision
-      allActions = try store.loadPendingActions()
+      try store.commitMerge(
+        decision: decision,
+        mergeAction: mergeAction,
+        trashAction: trashAction
+      )
+      decisions[liveSource.id] = decision
+      allActions = try store.loadPendingActions(forSpaceId: isSampleMode ? nil : currentSpaceId)
       sessionReviewedCount += 1
       rebuildQueue()
       checkDailyGoalMilestone()
@@ -495,27 +647,36 @@ final class AppState {
 
       pushUndo(UndoSnapshot(
         label: "Merge",
-        noteId: source.id,
+        noteId: liveSource.id,
         previousDecision: prev,
         createdActionIds: [mergeAction.id, trashAction.id],
         restoredAsSkippedRemoved: true
       ))
-      showToast("Queued merge into \"\(shortTitle(target.title))\"", actionLabel: "Undo") { [weak self] in
+      showToast("Queued merge into \"\(shortTitle(liveTarget.title))\"", actionLabel: "Undo") { [weak self] in
         self?.undoLastAction()
       }
+      return true
     } catch {
       showToast(error.localizedDescription, warning: true)
+      return false
     }
   }
 
-  func queueTrash(_ note: VaultNote) {
+  @discardableResult
+  func queueTrash(_ note: VaultNote) -> Bool {
+    if let reason = trashBlockReason(for: note.id) {
+      showToast(reason, warning: true)
+      return false
+    }
+
     let today = CalendarDay.today()
     let trashAction = PendingAction(
       kind: .trash,
       sourceNoteId: note.id,
       sourceTitle: note.title,
       sourceObjectType: note.objectType,
-      createdDay: today
+      createdDay: today,
+      spaceId: currentSpaceId
     )
     let prev = decisions[note.id]
     let decision = NoteDecision(
@@ -524,14 +685,14 @@ final class AppState {
       noteObjectType: note.objectType,
       status: .trashed,
       detail: "Queued for Capacities Trash",
-      decidedDay: today
+      decidedDay: today,
+      spaceId: currentSpaceId
     )
 
     do {
-      try store.savePendingAction(trashAction)
-      try store.saveDecision(decision)
+      try store.commitTrash(decision: decision, trashAction: trashAction)
       decisions[note.id] = decision
-      allActions = try store.loadPendingActions()
+      allActions = try store.loadPendingActions(forSpaceId: isSampleMode ? nil : currentSpaceId)
       sessionReviewedCount += 1
       rebuildQueue()
       checkDailyGoalMilestone()
@@ -547,8 +708,10 @@ final class AppState {
       showToast("Queued \"\(shortTitle(note.title))\" for Trash", actionLabel: "Undo") { [weak self] in
         self?.undoLastAction()
       }
+      return true
     } catch {
       showToast(error.localizedDescription, warning: true)
+      return false
     }
   }
 
@@ -559,9 +722,37 @@ final class AppState {
   }
 
   func restoreDecisionToQueue(_ decision: NoteDecision) {
+    let hasSyncedTrash = allActions.contains {
+      $0.status == .synced
+        && $0.kind == .trash
+        && $0.sourceNoteId.caseInsensitiveCompare(decision.noteId) == .orderedSame
+    }
+    let hasSyncedMerge = allActions.contains {
+      $0.status == .synced
+        && $0.kind == .mergeAppend
+        && $0.sourceNoteId.caseInsensitiveCompare(decision.noteId) == .orderedSame
+    }
+    if hasSyncedTrash {
+      showToast("This note has already been synced to Trash in Capacities.", warning: true)
+      return
+    }
+    if hasSyncedMerge {
+      showToast("Cannot return \"\(shortTitle(decision.noteTitle))\" to Queue — its text was already merged into the target note.", warning: true)
+      return
+    }
+
+    let pendingDeleteIds = allActions
+      .filter {
+        $0.status == .pending
+          && $0.sourceNoteId.caseInsensitiveCompare(decision.noteId) == .orderedSame
+      }
+      .map(\.id)
+
     do {
-      try store.deleteDecision(noteId: decision.noteId)
-      try store.deletePendingActions(forSourceNote: decision.noteId)
+      try store.restoreDecisionAndClearPending(
+        sourceNoteId: decision.noteId,
+        deletePendingIds: pendingDeleteIds
+      )
       skippedIds.remove(decision.noteId)
       reloadState()
       hydrateNoteIfNeeded(decision.noteId)
@@ -580,7 +771,8 @@ final class AppState {
       noteObjectType: decision.noteObjectType,
       status: .kept,
       detail: "Reworked and kept",
-      decidedDay: today
+      decidedDay: today,
+      spaceId: currentSpaceId
     )
     do {
       try store.saveDecision(updated)
@@ -591,7 +783,8 @@ final class AppState {
         noteId: decision.noteId,
         previousDecision: prev,
         createdActionIds: [],
-        restoredAsSkippedRemoved: false
+        restoredAsSkippedRemoved: false,
+        decrementsSessionCount: false
       ))
       showToast("Marked \"\(shortTitle(decision.noteTitle))\" as Kept", actionLabel: "Undo") { [weak self] in
         self?.undoLastAction()
@@ -602,6 +795,11 @@ final class AppState {
   }
 
   func trashFromRework(_ decision: NoteDecision) {
+    if let reason = trashBlockReason(for: decision.noteId) {
+      showToast(reason, warning: true)
+      return
+    }
+
     let today = CalendarDay.today()
     let prev = decisions[decision.noteId]
     let trashAction = PendingAction(
@@ -609,7 +807,8 @@ final class AppState {
       sourceNoteId: decision.noteId,
       sourceTitle: decision.noteTitle,
       sourceObjectType: decision.noteObjectType,
-      createdDay: today
+      createdDay: today,
+      spaceId: currentSpaceId
     )
     let updated = NoteDecision(
       noteId: decision.noteId,
@@ -617,20 +816,21 @@ final class AppState {
       noteObjectType: decision.noteObjectType,
       status: .trashed,
       detail: "Queued for Capacities Trash",
-      decidedDay: today
+      decidedDay: today,
+      spaceId: currentSpaceId
     )
     do {
-      try store.savePendingAction(trashAction)
-      try store.saveDecision(updated)
+      try store.commitTrash(decision: updated, trashAction: trashAction)
       decisions[decision.noteId] = updated
-      allActions = try store.loadPendingActions()
+      allActions = try store.loadPendingActions(forSpaceId: isSampleMode ? nil : currentSpaceId)
       rebuildQueue()
       pushUndo(UndoSnapshot(
         label: "Trash",
         noteId: decision.noteId,
         previousDecision: prev,
         createdActionIds: [trashAction.id],
-        restoredAsSkippedRemoved: false
+        restoredAsSkippedRemoved: false,
+        decrementsSessionCount: false
       ))
       showToast("Queued \"\(shortTitle(decision.noteTitle))\" for Trash", actionLabel: "Undo") { [weak self] in
         self?.undoLastAction()
@@ -641,32 +841,48 @@ final class AppState {
   }
 
   func discardPendingGroup(_ group: PendingActionGroup) {
+    if group.appendSynced && !group.isSynced {
+      showToast("Cannot cancel — text was already appended to the target note. Retry Sync to finish Trash.", warning: true)
+      return
+    }
+
     do {
       let proposalIds = Set(group.actions.compactMap { Self.proposalId(from: $0.id) })
-      for action in group.actions {
-        try store.deletePendingAction(id: action.id)
-      }
+      let actionIds = group.actions.filter { $0.status == .pending }.map(\.id)
       // Only restore the decision when this group actually trashes the source note,
       // so discarding a merge-without-trash, appendSection, or createHub never wipes
       // an unrelated decision.
       let restoresDecision = group.kind == .trash
         || group.actions.contains(where: { $0.kind == .trash })
       var didRestore = false
-      if restoresDecision,
-         let d = decisions[group.sourceNoteId],
-         d.status == .trashed || d.status == .merged {
-        try store.deleteDecision(noteId: group.sourceNoteId)
-        didRestore = true
-      }
-
       var didResetProposal = false
-      if !proposalIds.isEmpty {
-        let remainingPending = try store.loadPendingActions().filter { $0.status == .pending }
-        for pid in proposalIds {
-          let stillHasPending = remainingPending.contains { Self.proposalId(from: $0.id) == pid }
-          if !stillHasPending {
-            try store.updateProposalStatus(id: pid, status: .pending, reviewedDay: nil)
-            didResetProposal = true
+
+      try store.inTransaction {
+        let shouldClearDecision: String?
+        if restoresDecision,
+           let d = decisions[group.sourceNoteId],
+           d.status == .trashed || d.status == .merged {
+          shouldClearDecision = group.sourceNoteId
+          didRestore = true
+        } else {
+          shouldClearDecision = nil
+        }
+
+        try store.discardPendingActions(
+          actionIds: actionIds,
+          clearDecisionForSourceNoteId: shouldClearDecision
+        )
+
+        if !proposalIds.isEmpty {
+          let spaceId = isSampleMode ? nil : currentSpaceId
+          let remainingPending = try store.loadPendingActions(forSpaceId: spaceId)
+            .filter { $0.status == .pending }
+          for pid in proposalIds {
+            let stillHasPending = remainingPending.contains { Self.proposalId(from: $0.id) == pid }
+            if !stillHasPending {
+              try store.updateProposalStatus(id: pid, status: .pending, reviewedDay: nil)
+              didResetProposal = true
+            }
           }
         }
       }
@@ -696,10 +912,67 @@ final class AppState {
     return nil
   }
 
-  private func isNoteTrashedOrMerged(_ noteId: String) -> Bool {
+  func isNoteTrashedOrMerged(_ noteId: String) -> Bool {
     let status = decisions[noteId]?.status
       ?? decisions.first(where: { $0.key.caseInsensitiveCompare(noteId) == .orderedSame })?.value.status
     return status == .trashed || status == .merged
+  }
+
+  func isPendingTrashSource(_ noteId: String) -> Bool {
+    allActions.contains {
+      $0.status == .pending
+        && $0.kind == .trash
+        && $0.sourceNoteId.caseInsensitiveCompare(noteId) == .orderedSame
+    }
+  }
+
+  func isActiveMergeTarget(_ noteId: String) -> Bool {
+    allActions.contains {
+      $0.status == .pending
+        && ($0.kind == .mergeAppend || $0.kind == .appendSection)
+        && ($0.targetNoteId?.caseInsensitiveCompare(noteId) == .orderedSame)
+    }
+  }
+
+  func isActiveMergeSource(_ noteId: String) -> Bool {
+    let hasPendingMerge = allActions.contains {
+      $0.status == .pending
+        && $0.kind == .mergeAppend
+        && $0.sourceNoteId.caseInsensitiveCompare(noteId) == .orderedSame
+    }
+    if hasPendingMerge { return true }
+    let status = decisions[noteId]?.status
+      ?? decisions.first(where: { $0.key.caseInsensitiveCompare(noteId) == .orderedSame })?.value.status
+    return status == .merged
+  }
+
+  func mergeBlockReason(source: VaultNote, target: VaultNote) -> String? {
+    if source.id.caseInsensitiveCompare(target.id) == .orderedSame {
+      return "A note cannot be merged into itself."
+    }
+    if isNoteTrashedOrMerged(target.id) || isPendingTrashSource(target.id) {
+      return "Cannot merge into \"\(shortTitle(target.title))\" — it is already queued for Trash or Merge."
+    }
+    if isNoteTrashedOrMerged(source.id) || isPendingTrashSource(source.id) {
+      return "\"\(shortTitle(source.title))\" is already queued for Trash or Merge."
+    }
+    if isActiveMergeSource(target.id) {
+      return "Chained merges aren't supported — \"\(shortTitle(target.title))\" is already merging into another note."
+    }
+    if isActiveMergeTarget(source.id) {
+      return "Chained merges aren't supported — another pending change already targets \"\(shortTitle(source.title))\"."
+    }
+    return nil
+  }
+
+  func trashBlockReason(for noteId: String) -> String? {
+    if isActiveMergeTarget(noteId) {
+      return "Cannot Trash this note because another pending Merge or Append targets it. Cancel that pending change first."
+    }
+    if isPendingTrashSource(noteId) {
+      return "This note is already queued for Trash."
+    }
+    return nil
   }
 
   // MARK: - Mirror & Proposals
@@ -853,11 +1126,12 @@ final class AppState {
           showToast("Append proposal is missing a target note.", warning: true)
           return
         }
-        if isNoteTrashedOrMerged(targetId) {
+        if isNoteTrashedOrMerged(targetId) || isPendingTrashSource(targetId) {
           showToast("Target note is already trashed or merged in Otus.", warning: true)
           return
         }
-        if let sourceId = proposal.sourceNoteId, !sourceId.isEmpty, isNoteTrashedOrMerged(sourceId) {
+        if let sourceId = proposal.sourceNoteId, !sourceId.isEmpty,
+           (isNoteTrashedOrMerged(sourceId) || isPendingTrashSource(sourceId)) {
           showToast("Source note is already trashed or merged in Otus.", warning: true)
           return
         }
@@ -874,7 +1148,8 @@ final class AppState {
           targetTitle: proposal.targetNoteTitle ?? targetNote?.title ?? proposal.title,
           targetObjectType: targetType,
           appendMarkdown: proposal.markdown,
-          createdDay: today
+          createdDay: today,
+          spaceId: currentSpaceId
         )
         try store.approveProposalTransaction(
           proposalId: proposal.id,
@@ -907,7 +1182,8 @@ final class AppState {
           targetObjectType: objectType,
           appendMarkdown: proposal.markdown,
           createdDay: today,
-          targetStructureId: structureId
+          targetStructureId: structureId,
+          spaceId: currentSpaceId
         )
         try store.approveProposalTransaction(
           proposalId: proposal.id,
@@ -929,15 +1205,27 @@ final class AppState {
           showToast("Merge proposal needs both a source and target note.", warning: true)
           return
         }
-        if isNoteTrashedOrMerged(sourceId) {
+        let shouldTrash = includeTrash ?? proposal.includeTrash
+        if sourceId.caseInsensitiveCompare(targetId) == .orderedSame {
+          showToast("A note cannot be merged into itself.", warning: true)
+          return
+        }
+        if isNoteTrashedOrMerged(sourceId) || isPendingTrashSource(sourceId) {
           showToast("Source note is already trashed or merged in Otus.", warning: true)
           return
         }
-        if isNoteTrashedOrMerged(targetId) {
+        if isNoteTrashedOrMerged(targetId) || isPendingTrashSource(targetId) {
           showToast("Target note is already trashed or merged in Otus.", warning: true)
           return
         }
-        let shouldTrash = includeTrash ?? proposal.includeTrash
+        if isActiveMergeSource(targetId) {
+          showToast("Chained merges aren't supported — target note is already merging into another note.", warning: true)
+          return
+        }
+        if shouldTrash && isActiveMergeTarget(sourceId) {
+          showToast("Cannot Trash source note — another pending Merge or Append targets it.", warning: true)
+          return
+        }
         let sourceNote = notesById[sourceId]
         let targetNote = notesById[targetId]
         let sourceTitle = proposal.sourceNoteTitle ?? sourceNote?.title ?? proposal.title
@@ -957,7 +1245,8 @@ final class AppState {
           targetTitle: targetTitle,
           targetObjectType: targetType,
           appendMarkdown: proposal.markdown,
-          createdDay: today
+          createdDay: today,
+          spaceId: currentSpaceId
         )
         var pendingActions = [mergeAction]
         var decision: NoteDecision? = nil
@@ -973,7 +1262,8 @@ final class AppState {
             targetNoteId: targetId,
             targetTitle: targetTitle,
             targetObjectType: targetType,
-            createdDay: today
+            createdDay: today,
+            spaceId: currentSpaceId
           )
           pendingActions.append(trashAction)
 
@@ -984,7 +1274,8 @@ final class AppState {
             status: .merged,
             detail: "Merged into \"\(targetTitle)\" (from proposal)",
             targetNoteId: targetId,
-            decidedDay: today
+            decidedDay: today,
+            spaceId: currentSpaceId
           )
         }
 
@@ -1031,7 +1322,8 @@ final class AppState {
           noteObjectType: noteType,
           status: .rework,
           detail: detail,
-          decidedDay: today
+          decidedDay: today,
+          spaceId: currentSpaceId
         )
         try store.approveProposalTransaction(
           proposalId: proposal.id,
@@ -1101,21 +1393,29 @@ final class AppState {
   func undoLastAction() {
     guard let snap = undoStack.popLast() else { return }
     do {
-      try store.restoreDecision(snap.previousDecision, for: snap.noteId)
-      for extra in snap.extraDecisions {
-        try store.restoreDecision(extra.previousDecision, for: extra.noteId)
-        if snap.restoredAsSkippedRemoved {
-          skippedIds.remove(extra.noteId)
+      try store.inTransaction {
+        try store.applyUndo(
+          noteId: snap.noteId,
+          previousDecision: snap.previousDecision,
+          deletePendingIds: snap.createdActionIds,
+          recreatePendingActions: snap.recreatePendingActions
+        )
+        for extra in snap.extraDecisions {
+          try store.restoreDecision(extra.previousDecision, for: extra.noteId)
         }
-      }
-      for actionId in snap.createdActionIds {
-        try store.deletePendingAction(id: actionId)
       }
       if snap.restoredAsSkippedRemoved {
         skippedIds.remove(snap.noteId)
+        for extra in snap.extraDecisions {
+          skippedIds.remove(extra.noteId)
+        }
       }
-      sessionReviewedCount = max(0, sessionReviewedCount - 1)
+      if snap.decrementsSessionCount {
+        sessionReviewedCount = max(0, sessionReviewedCount - 1)
+      }
+      pinnedCandidateId = snap.noteId
       reloadState()
+      hydrateUpcomingCandidates()
       if todayReviewedCount < nextGoalThreshold {
         showSessionCompleteCard = false
       }
@@ -1142,6 +1442,12 @@ final class AppState {
     }
     do {
       try KeychainTokenStore.saveToken(trimmed)
+      if isSampleMode {
+        storeContextGeneration = UUID()
+        store = persistentStore
+        isSampleMode = false
+        resetTransientStateForSpaceChange()
+      }
       hasSavedToken = true
       showConnectSheet = false
       syncCapacitiesIndex(forceFull: true)
@@ -1152,8 +1458,12 @@ final class AppState {
 
   func disconnectCapacities(clearCache: Bool) {
     cancelWarmCache()
+    let wasSampleMode = isSampleMode
+    storeContextGeneration = UUID()
     KeychainTokenStore.deleteToken()
     hasSavedToken = false
+    store = persistentStore
+    isSampleMode = false
     if clearCache {
       try? store.clearCapacitiesCache()
       connectedSpace = nil
@@ -1164,8 +1474,45 @@ final class AppState {
       duplicates = []
       queue = []
       filterCounts = [:]
+      decisions = [:]
+      allActions = []
+      proposals = []
+      resetTransientStateForSpaceChange()
+    } else if wasSampleMode {
+      resetTransientStateForSpaceChange()
+      vaultSource = nil
+      notes = []
+      notesById = [:]
+      structures = []
+      duplicates = []
+      queue = []
+      filterCounts = [:]
+      decisions = [:]
+      allActions = []
+      proposals = []
+      connectedSpace = try? store.loadSpace()
+      loadFromLocalSQLiteCache(reloadDecisionsAndActions: true)
+      resetGoalThresholdForCurrentCount()
     }
     showToast(clearCache ? "Disconnected and cleared local cache" : "Removed token from Keychain (local cache kept)")
+  }
+
+  private func resetTransientStateForSpaceChange() {
+    undoStack.removeAll()
+    skippedIds.removeAll()
+    hydratingNoteIds.removeAll()
+    isSyncingIndex = false
+    isSyncingPending = false
+    syncProgress = nil
+    warmCacheProgress = nil
+    pinnedCandidateId = nil
+    hasPendingQueueResort = false
+    isEditingQueueDraft = false
+    showSyncConfirmation = false
+    showSessionCompleteCard = false
+    lastMirrorExportResult = nil
+    lastMirrorExportURL = nil
+    sessionReviewedCount = 0
   }
 
   func syncCapacitiesIndex(forceFull: Bool = false) {
@@ -1175,6 +1522,16 @@ final class AppState {
       return
     }
 
+    cancelWarmCache()
+    if isSampleMode {
+      storeContextGeneration = UUID()
+      store = persistentStore
+      isSampleMode = false
+      resetTransientStateForSpaceChange()
+    }
+
+    let previousSpaceId = connectedSpace?.id
+    let contextGen = storeContextGeneration
     isSyncingIndex = true
     syncProgress = SyncProgress(phase: "Connecting to Capacities…")
     let client = CapacitiesAPIClient(token: token)
@@ -1189,13 +1546,32 @@ final class AppState {
           forceFull: forceFull
         ) { progress in
           Task { @MainActor [weak self] in
-            self?.syncProgress = progress
+            guard let self, self.storeContextGeneration == contextGen else { return }
+            self.syncProgress = progress
           }
         }
+        guard self.storeContextGeneration == contextGen else { return }
         self.isSyncingIndex = false
         self.syncProgress = nil
-        self.loadFromLocalSQLiteCache()
-        if summary.wasIncremental {
+
+        let switchedSpace = previousSpaceId != nil && previousSpaceId != summary.space.id
+        var previousSpacePendingCount = 0
+        if switchedSpace, let prevId = previousSpaceId {
+          self.storeContextGeneration = UUID()
+          previousSpacePendingCount = (try? localStore.loadPendingActions(forSpaceId: prevId)
+            .filter { $0.status == .pending }.count) ?? 0
+          self.resetTransientStateForSpaceChange()
+        }
+
+        self.loadFromLocalSQLiteCache(reloadDecisionsAndActions: true)
+        self.resetGoalThresholdForCurrentCount()
+
+        if switchedSpace && previousSpacePendingCount > 0 {
+          self.showToast(
+            "Switched to \(summary.space.title). Previous space still has \(previousSpacePendingCount) unsynced pending change\(previousSpacePendingCount == 1 ? "" : "s").",
+            warning: true
+          )
+        } else if summary.wasIncremental {
           let msg = summary.syncedObjectCount == 0
             ? "Up to date with \(summary.space.title)"
             : "Synced \(summary.syncedObjectCount) updated note\(summary.syncedObjectCount == 1 ? "" : "s")"
@@ -1204,6 +1580,7 @@ final class AppState {
           self.showToast("Loaded \(summary.syncedObjectCount.formatted()) objects from \(summary.space.title)")
         }
       } catch {
+        guard self.storeContextGeneration == contextGen else { return }
         self.isSyncingIndex = false
         self.syncProgress = nil
         self.showToast(error.localizedDescription, warning: true)
@@ -1217,12 +1594,15 @@ final class AppState {
     guard !pending.isEmpty else { return }
 
     guard vaultSource?.kind == .capacitiesAPI,
+          !isSampleMode,
           let token = KeychainTokenStore.loadToken() else {
       showToast("Connect your Capacities API token to sync changes.", warning: true)
       showConnectSheet = true
       return
     }
 
+    cancelWarmCache()
+    let contextGen = storeContextGeneration
     isSyncingPending = true
     let client = CapacitiesAPIClient(token: token)
     let localStore = store
@@ -1234,9 +1614,9 @@ final class AppState {
         client: client,
         store: localStore
       )
+      guard self.storeContextGeneration == contextGen else { return }
       self.isSyncingPending = false
-      self.reloadState()
-      self.loadFromLocalSQLiteCache()
+      self.loadFromLocalSQLiteCache(reloadDecisionsAndActions: true)
 
       if report.failedItems.isEmpty {
         let createdHub = pending.contains { $0.kind == .createHub }
@@ -1258,6 +1638,7 @@ final class AppState {
 
   func hydrateNoteIfNeeded(_ noteId: String, force: Bool = false) {
     guard vaultSource?.kind == .capacitiesAPI,
+          !isSampleMode,
           let token = KeychainTokenStore.loadToken(),
           let note = notesById[noteId],
           (force || !note.hasLoadedBody),
@@ -1265,18 +1646,25 @@ final class AppState {
       return
     }
 
+    let contextGen = storeContextGeneration
     hydratingNoteIds.insert(noteId)
     let client = CapacitiesAPIClient(token: token)
     let localStore = store
 
     Task { [weak self] in
       guard let self else { return }
-      defer { self.hydratingNoteIds.remove(noteId) }
+      defer {
+        if self.storeContextGeneration == contextGen {
+          self.hydratingNoteIds.remove(noteId)
+        }
+      }
       do {
         if let updated = try await CapacitiesSyncEngine.hydrateObject(note: note, client: client, store: localStore) {
+          guard self.storeContextGeneration == contextGen else { return }
           self.replaceCachedNoteInMemory(updated)
         }
       } catch {
+        guard self.storeContextGeneration == contextGen else { return }
         if force {
           self.showToast(error.localizedDescription, warning: true)
         }
@@ -1294,7 +1682,7 @@ final class AppState {
   }
 
   func startWarmOfflineCache() {
-    guard !isWarmingCache else { return }
+    guard !isWarmingCache, !isSyncingIndex, !isSyncingPending, !isSampleMode else { return }
     guard vaultSource?.kind == .capacitiesAPI,
           let token = KeychainTokenStore.loadToken() else {
       showToast("Connect your Capacities token first.", warning: true)
@@ -1307,6 +1695,8 @@ final class AppState {
       return
     }
 
+    let gen = UUID()
+    warmCacheGeneration = gen
     isWarmingCache = true
     let client = CapacitiesAPIClient(token: token)
     let localStore = store
@@ -1320,37 +1710,54 @@ final class AppState {
           store: localStore
         ) { progress in
           Task { @MainActor [weak self] in
-            self?.syncProgress = progress
-            if progress.completed > 0 && progress.completed % 5 == 0 {
-              self?.loadFromLocalSQLiteCache()
+            guard let self, self.warmCacheGeneration == gen else { return }
+            self.warmCacheProgress = progress
+            if progress.completed > 0 && progress.completed % 10 == 0
+                && !self.isSampleMode && !self.isSyncingIndex && !self.isSyncingPending {
+              self.loadFromLocalSQLiteCache(preserveOrder: true)
             }
           }
         }
+        guard self.warmCacheGeneration == gen else { return }
+        self.warmCacheGeneration = nil
         self.isWarmingCache = false
-        self.syncProgress = nil
-        self.loadFromLocalSQLiteCache()
+        self.warmCacheProgress = nil
+        if !self.isSampleMode && !self.isSyncingIndex && !self.isSyncingPending {
+          self.loadFromLocalSQLiteCache(preserveOrder: true)
+        }
         self.showToast("Cached \(count) notes locally for instant reading")
       } catch is CancellationError {
+        guard self.warmCacheGeneration == gen else { return }
+        self.warmCacheGeneration = nil
         self.isWarmingCache = false
-        self.syncProgress = nil
-        self.loadFromLocalSQLiteCache()
+        self.warmCacheProgress = nil
+        if !self.isSampleMode && !self.isSyncingIndex && !self.isSyncingPending {
+          self.loadFromLocalSQLiteCache(preserveOrder: true)
+        }
         self.showToast("Paused background caching")
       } catch {
+        guard self.warmCacheGeneration == gen else { return }
+        self.warmCacheGeneration = nil
         self.isWarmingCache = false
-        self.syncProgress = nil
-        self.loadFromLocalSQLiteCache()
+        self.warmCacheProgress = nil
+        if !self.isSampleMode && !self.isSyncingIndex && !self.isSyncingPending {
+          self.loadFromLocalSQLiteCache(preserveOrder: true)
+        }
         self.showToast(error.localizedDescription, warning: true)
       }
     }
   }
 
   func cancelWarmCache() {
+    warmCacheGeneration = nil
     warmCacheTask?.cancel()
     warmCacheTask = nil
+    isWarmingCache = false
+    warmCacheProgress = nil
   }
 
   func presentSeedFromBackupPicker() {
-    guard vaultSource?.kind == .capacitiesAPI else {
+    guard vaultSource?.kind == .capacitiesAPI, !isSampleMode else {
       showToast("Connect your Capacities token first so bodies match real object IDs.", warning: true)
       return
     }
@@ -1364,6 +1771,8 @@ final class AppState {
 
     guard panel.runModal() == .OK, let url = panel.url else { return }
 
+    cancelWarmCache()
+    let contextGen = storeContextGeneration
     isSyncingIndex = true
     syncProgress = SyncProgress(phase: "Reading local Capacities backup…")
     let localStore = store
@@ -1381,6 +1790,7 @@ final class AppState {
         }
       }.value
 
+      guard self.storeContextGeneration == contextGen else { return }
       self.isSyncingIndex = false
       self.syncProgress = nil
       switch result {
@@ -1394,16 +1804,16 @@ final class AppState {
   }
 
   func loadSampleVault() {
-    warmCacheTask?.cancel()
-    warmCacheTask = nil
-    isWarmingCache = false
+    cancelWarmCache()
+    storeContextGeneration = UUID()
+    resetTransientStateForSpaceChange()
     connectedSpace = nil
-    undoStack.removeAll()
-    hydratingNoteIds.removeAll()
-    lastMirrorExportResult = nil
-    lastMirrorExportURL = nil
+    decisions = [:]
+    allActions = []
+    proposals = []
+    isSampleMode = true
+    store = (try? SQLiteStore(url: nil)) ?? persistentStore
     nextGoalThreshold = dailyGoal
-    showSessionCompleteCard = false
 
     let sample = SampleVault.make()
     vaultSource = sample.source
@@ -1411,12 +1821,10 @@ final class AppState {
     notesById = Dictionary(uniqueKeysWithValues: sample.notes.map { ($0.id, $0) })
     structures = []
     duplicates = sample.duplicates
-    skippedIds = []
-    sessionReviewedCount = 0
     selectedFilter = .all
     selectedSection = .queue
-    rebuildQueue()
-    showToast("Loaded sample notes")
+    rebuildQueue(preserveOrder: false)
+    showToast("Loaded sample notes (isolated in memory)")
   }
 
   private func replaceCachedNoteInMemory(_ updated: VaultNote) {
@@ -1436,7 +1844,7 @@ final class AppState {
         lastSyncISO: source.lastSyncISO
       )
     }
-    rebuildQueue()
+    rebuildQueue(preserveOrder: true)
   }
 
   // MARK: - Helpers
@@ -1477,7 +1885,10 @@ final class AppState {
   }
 
   func dismissToast() {
+    toastClearTask?.cancel()
+    toastClearTask = nil
     statusMessage = nil
+    statusAccentIsWarning = false
     toastActionLabel = nil
     toastAction = nil
   }

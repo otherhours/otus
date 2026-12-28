@@ -37,6 +37,21 @@ public struct NotePreviewSummary: Hashable, Sendable {
   }
 }
 
+/// Error thrown when attempting to compose merge Markdown for an unsafe or empty source note.
+public enum MergeCompositionError: Error, LocalizedError, Equatable, Sendable {
+  case unhydratedSource(String)
+  case emptySourceContent(String)
+
+  public var errorDescription: String? {
+    switch self {
+    case .unhydratedSource(let title):
+      return "Cannot merge \"\(title)\" yet because its text has not been loaded from Capacities."
+    case .emptySourceContent(let title):
+      return "\"\(title)\" has no body text or description to merge."
+    }
+  }
+}
+
 /// Builds a ranked, plain-English queue of notes that are potentially useless, outdated,
 /// redundant, or worth folding into another note — plus safe merge text composition.
 public enum PruningEngine {
@@ -203,13 +218,18 @@ public enum PruningEngine {
     noteToKeep: String = "",
     day: CalendarDay = .today()
   ) -> String {
+    let cleanTitle = sanitizedHeadingTitle(source.title)
     let custom = noteToKeep.trimmingCharacters(in: .whitespacesAndNewlines)
     let rawBody = source.bodyMarkdown.trimmingCharacters(in: .whitespacesAndNewlines)
     let fallbackDesc = (source.descriptionText ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
 
-    var lines: [String] = ["### Merged from \(source.title) (\(day.isoString))"]
+    var lines: [String] = ["### Merged from \(cleanTitle) (\(day.isoString))"]
 
-    if let url = source.externalURL?.trimmingCharacters(in: .whitespacesAndNewlines), !url.isEmpty {
+    if let rawURL = source.externalURL?.trimmingCharacters(in: .whitespacesAndNewlines), !rawURL.isEmpty {
+      let url = rawURL
+        .replacingOccurrences(of: "\r\n", with: " ")
+        .replacingOccurrences(of: "\r", with: " ")
+        .replacingOccurrences(of: "\n", with: " ")
       lines.append("")
       lines.append("Source link: \(url)")
     }
@@ -226,6 +246,38 @@ public enum PruningEngine {
     }
 
     return lines.joined(separator: "\n")
+  }
+
+  /// Safe variant of `composeMergeMarkdown` that refuses to compose from unhydrated or
+  /// completely empty source notes unless `allowUnhydrated` is explicitly true.
+  public static func composeMergeMarkdownChecked(
+    source: VaultNote,
+    noteToKeep: String = "",
+    day: CalendarDay = .today(),
+    allowUnhydrated: Bool = false
+  ) throws -> String {
+    let cleanTitle = sanitizedHeadingTitle(source.title)
+    let custom = noteToKeep.trimmingCharacters(in: .whitespacesAndNewlines)
+    let rawBody = source.bodyMarkdown.trimmingCharacters(in: .whitespacesAndNewlines)
+    let fallbackDesc = (source.descriptionText ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    let url = source.externalURL?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+    if !source.hasLoadedBody && !allowUnhydrated {
+      throw MergeCompositionError.unhydratedSource(cleanTitle)
+    }
+    if !allowUnhydrated && custom.isEmpty && rawBody.isEmpty && fallbackDesc.isEmpty && url.isEmpty {
+      throw MergeCompositionError.emptySourceContent(cleanTitle)
+    }
+
+    return composeMergeMarkdown(source: source, noteToKeep: noteToKeep, day: day)
+  }
+
+  private static func sanitizedHeadingTitle(_ raw: String) -> String {
+    let collapsed = raw
+      .components(separatedBy: .whitespacesAndNewlines)
+      .filter { !$0.isEmpty }
+      .joined(separator: " ")
+    return collapsed.isEmpty ? "Untitled" : collapsed
   }
 
   public static func formatAge(_ days: Int) -> String {

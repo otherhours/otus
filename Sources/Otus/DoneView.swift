@@ -76,9 +76,25 @@ struct DoneView: View {
           .frame(maxWidth: .infinity, alignment: .leading)
           .padding(32)
         } else {
+          let today = CalendarDay.today()
+          let syncedTrashIds = Set(
+            state.syncedActions
+              .filter { $0.kind == .trash }
+              .map { $0.sourceNoteId.lowercased() }
+          )
+          let syncedMergeIds = Set(
+            state.syncedActions
+              .filter { $0.kind == .mergeAppend }
+              .map { $0.sourceNoteId.lowercased() }
+          )
           LazyVStack(spacing: 0) {
             ForEach(visibleDecisions) { decision in
-              decisionRow(decision)
+              decisionRow(
+                decision,
+                syncedTrashIds: syncedTrashIds,
+                syncedMergeIds: syncedMergeIds,
+                today: today
+              )
               OtusRule(opacity: 0.45)
                 .padding(.horizontal, 28)
             }
@@ -96,12 +112,17 @@ struct DoneView: View {
     }
   }
 
-  private func decisionRow(_ decision: NoteDecision) -> some View {
+  private func decisionRow(
+    _ decision: NoteDecision,
+    syncedTrashIds: Set<String>,
+    syncedMergeIds: Set<String>,
+    today: CalendarDay
+  ) -> some View {
     let sourceNote = state.notesById[decision.noteId]
-    let alreadySynced = state.syncedActions.contains {
-      $0.sourceNoteId == decision.noteId && $0.kind == .trash
-    }
-    let waitingDays = max(0, CalendarDay.today().days(since: decision.decidedDay))
+    let normId = decision.noteId.lowercased()
+    let alreadySyncedTrash = syncedTrashIds.contains(normId)
+    let hasSyncedMerge = syncedMergeIds.contains(normId)
+    let waitingDays = max(0, today.days(since: decision.decidedDay))
     let dateLabel: String = {
       if decision.status == .rework {
         if waitingDays == 0 { return "Added today" }
@@ -164,14 +185,19 @@ struct DoneView: View {
         .help("Queue for recoverable Capacities Trash")
       }
 
-      if !alreadySynced {
-        OtusActionPill(title: "Put Back") {
-          state.restoreDecisionToQueue(decision)
-        }
-      } else {
+      if alreadySyncedTrash {
         Text("Synced")
           .font(OtusType.metaStrong)
           .foregroundStyle(OtusPalette.mutedText)
+      } else if hasSyncedMerge {
+        Text("Merged")
+          .font(OtusType.metaStrong)
+          .foregroundStyle(OtusPalette.ochreText)
+          .help("Text was already appended to the target note in Capacities — review in Pending instead of returning to Queue.")
+      } else {
+        OtusActionPill(title: "Put Back") {
+          state.restoreDecisionToQueue(decision)
+        }
       }
     }
     .padding(.horizontal, 28)

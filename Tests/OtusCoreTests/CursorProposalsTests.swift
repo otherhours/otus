@@ -1161,7 +1161,7 @@ final class CursorProposalsTests: XCTestCase {
     XCTAssertEqual(reloadedHub.kind, .createHub)
     XCTAssertEqual(reloadedHub.targetStructureId, "RootPage")
 
-    // Verify schema_version bumped to "5" and target_structure_id column exists.
+    // Verify schema_version bumped to "6" and target_structure_id column exists.
     var checkDB: OpaquePointer?
     XCTAssertEqual(sqlite3_open_v2(dbURL.path, &checkDB, SQLITE_OPEN_READONLY, nil), SQLITE_OK)
     defer { sqlite3_close(checkDB) }
@@ -1171,7 +1171,7 @@ final class CursorProposalsTests: XCTestCase {
     defer { sqlite3_finalize(versionStmt) }
     XCTAssertEqual(sqlite3_step(versionStmt), SQLITE_ROW)
     let schemaVersion = String(cString: sqlite3_column_text(versionStmt, 0))
-    XCTAssertEqual(schemaVersion, "5")
+    XCTAssertEqual(schemaVersion, "6")
   }
 
   func testSQLiteStorePersistsUpdatesAndDeletesCursorProposals() throws {

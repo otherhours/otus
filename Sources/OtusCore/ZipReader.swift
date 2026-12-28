@@ -10,9 +10,16 @@ public enum ZipReader {
     public let modifiedDate: Date?
   }
 
+  private static let maxEntryUncompressedBytes = 64 * 1024 * 1024   // 64 MB per entry
+  private static let maxTotalUncompressedBytes = 512 * 1024 * 1024  // 512 MB per archive
+  private static let maxCompressionRatio = 200
+  private static let minRatioCheckBytes = 64 * 1024
+
   private struct CentralEntry {
     let path: String
+    let generalPurposeFlags: UInt16
     let compressionMethod: UInt16
+    let crc32: UInt32
     let compressedSize: UInt32
     let uncompressedSize: UInt32
     let localHeaderOffset: UInt32
@@ -42,9 +49,25 @@ public enum ZipReader {
       throw OtusError.invalidZip("Missing End of Central Directory signature.")
     }
 
-    let entryCount = Int(readUInt16(data, at: eocdOffset + 10))
-    let centralDirSize = Int(readUInt32(data, at: eocdOffset + 12))
-    let centralDirOffset = Int(readUInt32(data, at: eocdOffset + 16))
+    let diskNumber = readUInt16(data, at: eocdOffset + 4)
+    let cdStartDisk = readUInt16(data, at: eocdOffset + 6)
+    let diskEntries = readUInt16(data, at: eocdOffset + 8)
+    let rawEntryCount = readUInt16(data, at: eocdOffset + 10)
+    let rawCentralDirSize = readUInt32(data, at: eocdOffset + 12)
+    let rawCentralDirOffset = readUInt32(data, at: eocdOffset + 16)
+
+    if diskNumber == 0xFFFF
+      || cdStartDisk == 0xFFFF
+      || diskEntries == 0xFFFF
+      || rawEntryCount == 0xFFFF
+      || rawCentralDirSize == 0xFFFFFFFF
+      || rawCentralDirOffset == 0xFFFFFFFF {
+      throw OtusError.invalidZip("ZIP64 archives are not supported.")
+    }
+
+    let entryCount = Int(rawEntryCount)
+    let centralDirSize = Int(rawCentralDirSize)
+    let centralDirOffset = Int(rawCentralDirOffset)
 
     guard centralDirOffset >= 0,
           centralDirSize >= 0,
@@ -55,15 +78,17 @@ public enum ZipReader {
     var cursor = centralDirOffset
     let centralEnd = centralDirOffset + centralDirSize
     var headers: [CentralEntry] = []
-    headers.reserveCapacity(entryCount)
+    headers.reserveCapacity(min(entryCount, centralDirSize / 46))
 
     while cursor + 46 <= centralEnd {
       let sig = readUInt32(data, at: cursor)
       guard sig == 0x02014b50 else { break }
 
+      let gpFlags = readUInt16(data, at: cursor + 8)
       let method = readUInt16(data, at: cursor + 10)
       let dosTime = readUInt16(data, at: cursor + 12)
       let dosDate = readUInt16(data, at: cursor + 14)
+      let crc = readUInt32(data, at: cursor + 16)
       let compSize = readUInt32(data, at: cursor + 20)
       let uncompSize = readUInt32(data, at: cursor + 24)
       let nameLen = Int(readUInt16(data, at: cursor + 28))
@@ -86,17 +111,25 @@ public enum ZipReader {
 
       guard !path.isEmpty,
             !path.hasSuffix("/"),
-            !path.hasPrefix("__MACOSX/"),
-            !path.contains("/.DS_Store"),
-            path != ".DS_Store",
+            !path.hasSuffix("\\"),
+            !isIgnoredMetadataPath(path),
             !isUnsafePath(path),
             filter(path) else {
         continue
       }
 
+      if (gpFlags & 0x0001) != 0 {
+        throw OtusError.invalidZip("Encrypted ZIP entry is not supported: \(path)")
+      }
+      if compSize == 0xFFFFFFFF || uncompSize == 0xFFFFFFFF || localOffset == 0xFFFFFFFF {
+        throw OtusError.invalidZip("ZIP64 entry is not supported: \(path)")
+      }
+
       headers.append(CentralEntry(
         path: path,
+        generalPurposeFlags: gpFlags,
         compressionMethod: method,
+        crc32: crc,
         compressedSize: compSize,
         uncompressedSize: uncompSize,
         localHeaderOffset: localOffset,
@@ -107,30 +140,62 @@ public enum ZipReader {
 
     var results: [Entry] = []
     results.reserveCapacity(headers.count)
+    var totalUncompressedBytes = 0
 
     for header in headers {
+      let remainingBudget = maxTotalUncompressedBytes - totalUncompressedBytes
+      let entryCap = min(maxEntryUncompressedBytes, remainingBudget)
+      let expectedSize = Int(header.uncompressedSize)
+
+      guard expectedSize >= 0, expectedSize <= maxEntryUncompressedBytes else {
+        throw OtusError.invalidZip("Entry exceeds maximum allowed size (64 MB): \(header.path)")
+      }
+      guard expectedSize <= remainingBudget else {
+        throw OtusError.invalidZip("Archive exceeds maximum allowed extracted size (512 MB).")
+      }
+
       let lhOffset = Int(header.localHeaderOffset)
       guard lhOffset + 30 <= data.count,
             readUInt32(data, at: lhOffset) == 0x04034b50 else {
-        continue
+        throw OtusError.invalidZip("Invalid local file header for entry: \(header.path)")
       }
       let localNameLen = Int(readUInt16(data, at: lhOffset + 26))
       let localExtraLen = Int(readUInt16(data, at: lhOffset + 28))
       let payloadStart = lhOffset + 30 + localNameLen + localExtraLen
       let payloadEnd = payloadStart + Int(header.compressedSize)
-      guard payloadStart >= 0, payloadEnd <= data.count else { continue }
+      guard payloadStart >= 0, payloadEnd <= data.count else {
+        throw OtusError.invalidZip("Entry payload exceeds archive bounds: \(header.path)")
+      }
 
       let payload = data.subdata(in: payloadStart..<payloadEnd)
       let decoded: Data
       switch header.compressionMethod {
       case 0:
+        guard payload.count == expectedSize else {
+          throw OtusError.invalidZip("Stored entry size mismatch for: \(header.path)")
+        }
+        guard payload.count <= entryCap else {
+          throw OtusError.invalidZip("Entry exceeds maximum allowed extracted size: \(header.path)")
+        }
         decoded = payload
       case 8:
-        decoded = try inflateRawDeflate(payload, expectedSize: Int(header.uncompressedSize))
+        decoded = try inflateRawDeflate(
+          payload,
+          expectedSize: expectedSize,
+          maxBytes: entryCap
+        )
+        guard decoded.count == expectedSize else {
+          throw OtusError.invalidZip("Inflated entry size mismatch for: \(header.path)")
+        }
       default:
-        continue
+        throw OtusError.invalidZip("Unsupported compression method (\(header.compressionMethod)) for: \(header.path)")
       }
 
+      guard crc32(decoded) == header.crc32 else {
+        throw OtusError.invalidZip("CRC-32 mismatch for entry: \(header.path)")
+      }
+
+      totalUncompressedBytes += decoded.count
       results.append(Entry(
         path: header.path,
         data: decoded,
@@ -222,8 +287,16 @@ public enum ZipReader {
     return nil
   }
 
-  private static func inflateRawDeflate(_ compressed: Data, expectedSize: Int) throws -> Data {
-    if compressed.isEmpty { return Data() }
+  private static func inflateRawDeflate(_ compressed: Data, expectedSize: Int, maxBytes: Int) throws -> Data {
+    if compressed.isEmpty {
+      if expectedSize > 0 {
+        throw OtusError.invalidZip("Truncated deflate stream.")
+      }
+      return Data()
+    }
+
+    let (ratioCap, overflow) = compressed.count.multipliedReportingOverflow(by: maxCompressionRatio)
+    let ratioLimit = overflow ? Int.max : max(minRatioCheckBytes, ratioCap)
 
     let dummyDst = UnsafeMutablePointer<UInt8>.allocate(capacity: 1)
     let dummySrc = UnsafeMutablePointer<UInt8>.allocate(capacity: 1)
@@ -250,12 +323,15 @@ public enum ZipReader {
     defer { dstBuffer.deallocate() }
 
     var output = Data()
-    if expectedSize > 0 && expectedSize < 64 * 1024 * 1024 {
-      output.reserveCapacity(expectedSize)
+    if expectedSize > 0 {
+      output.reserveCapacity(min(expectedSize, maxBytes, 16 * 1024 * 1024))
     }
 
+    var sawEnd = false
     try compressed.withUnsafeBytes { rawBuf in
-      guard let basePtr = rawBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else { return }
+      guard let basePtr = rawBuf.baseAddress?.assumingMemoryBound(to: UInt8.self) else {
+        throw OtusError.invalidZip("Empty deflate input buffer.")
+      }
       stream.src_ptr = basePtr
       stream.src_size = compressed.count
 
@@ -265,26 +341,55 @@ public enum ZipReader {
         let status = compression_stream_process(&stream, Int32(COMPRESSION_STREAM_FINALIZE.rawValue))
         let produced = chunkSize - stream.dst_size
         if produced > 0 {
+          let newSize = output.count + produced
+          if newSize > maxBytes {
+            throw OtusError.invalidZip("Entry exceeds maximum allowed uncompressed size.")
+          }
+          if newSize > ratioLimit {
+            throw OtusError.invalidZip("Entry exceeds maximum allowed compression ratio.")
+          }
           output.append(dstBuffer, count: produced)
         }
         if status == COMPRESSION_STATUS_END {
+          sawEnd = true
           break
         }
         if status == COMPRESSION_STATUS_ERROR {
           throw OtusError.invalidZip("Corrupt deflate stream.")
         }
         if produced == 0 && stream.src_size == 0 {
-          break
+          throw OtusError.invalidZip("Truncated deflate stream.")
         }
       }
+    }
+
+    guard sawEnd else {
+      throw OtusError.invalidZip("Truncated deflate stream.")
     }
 
     return output
   }
 
+  private static func isIgnoredMetadataPath(_ path: String) -> Bool {
+    let normalized = path.replacingOccurrences(of: "\\", with: "/")
+    if normalized == ".DS_Store" || normalized.hasSuffix("/.DS_Store") { return true }
+    if normalized == "__MACOSX" || normalized.hasPrefix("__MACOSX/") || normalized.contains("/__MACOSX/") {
+      return true
+    }
+    return false
+  }
+
   private static func isUnsafePath(_ path: String) -> Bool {
-    if path.hasPrefix("/") || path.hasPrefix("\\") { return true }
-    let components = path.split(separator: "/")
+    if path.contains("\0") { return true }
+    let normalized = path.replacingOccurrences(of: "\\", with: "/")
+    if normalized.hasPrefix("/") { return true }
+    if normalized.count >= 2 {
+      let chars = normalized.prefix(2)
+      if let first = chars.first, first.isASCII && first.isLetter && chars.last == ":" {
+        return true
+      }
+    }
+    let components = normalized.split(separator: "/", omittingEmptySubsequences: false)
     return components.contains("..")
   }
 

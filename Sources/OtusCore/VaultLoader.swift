@@ -127,26 +127,33 @@ public enum VaultLoader {
 
     var rawDocs: [RawDocument] = []
     var collectionMemberships: [String: Set<String>] = [:]
-    let rootPrefix = contentRoot.standardizedFileURL.path.hasSuffix("/")
-      ? contentRoot.standardizedFileURL.path
-      : contentRoot.standardizedFileURL.path + "/"
+    let resolvedRoot = contentRoot.resolvingSymlinksInPath().standardizedFileURL
+    let rootPrefix = resolvedRoot.path.hasSuffix("/")
+      ? resolvedRoot.path
+      : resolvedRoot.path + "/"
 
     for case let fileURL as URL in enumerator {
       let ext = fileURL.pathExtension.lowercased()
       guard ext == "md" || ext == "csv" else { continue }
-      let stdPath = fileURL.standardizedFileURL.path
-      let relPath = stdPath.hasPrefix(rootPrefix)
-        ? String(stdPath.dropFirst(rootPrefix.count))
-        : fileURL.lastPathComponent
+      let resolvedFileURL = fileURL.resolvingSymlinksInPath().standardizedFileURL
+      let stdPath = resolvedFileURL.path
+      let relPath: String
+      if stdPath.hasPrefix(rootPrefix) {
+        relPath = String(stdPath.dropFirst(rootPrefix.count))
+      } else if let prefixRange = stdPath.range(of: rootPrefix, options: [.anchored, .caseInsensitive]) {
+        relPath = String(stdPath[prefixRange.upperBound...])
+      } else {
+        relPath = resolvedFileURL.lastPathComponent
+      }
 
-      guard let data = try? Data(contentsOf: fileURL),
+      guard let data = try? Data(contentsOf: resolvedFileURL),
             let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .macOSRoman) else {
         continue
       }
 
       if ext == "csv" {
         let csvDir = (relPath as NSString).deletingLastPathComponent
-        let collectionName = fileURL.deletingPathExtension().lastPathComponent
+        let collectionName = resolvedFileURL.deletingPathExtension().lastPathComponent
         for ref in MarkdownParser.parseCapacitiesCollectionCSV(text) {
           let resolvedId = normalizeCanonicalId(resolveRelativePath(baseDir: csvDir, target: ref))
           collectionMemberships[resolvedId, default: []].insert(collectionName)
@@ -154,12 +161,12 @@ public enum VaultLoader {
       } else if ext == "md" {
         let canonical = normalizeCanonicalId(relPath)
         let folder = topFolderName(of: canonical)
-        let modDay = (try? fileURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
+        let modDay = (try? resolvedFileURL.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
           .map { CalendarDay.from(date: $0) }
         rawDocs.append(RawDocument(
           id: canonical,
           relativePath: relPath,
-          absoluteURL: fileURL,
+          absoluteURL: resolvedFileURL,
           folderName: folder,
           rawMarkdown: text,
           fileModifiedDay: modDay
@@ -178,17 +185,25 @@ public enum VaultLoader {
     return finalizeBackup(source: source, rawDocs: rawDocs, collectionMemberships: collectionMemberships)
   }
 
-  private static func findNewestZip(in dir: URL) -> URL? {
+  private static func findNewestZip(in dir: URL, maxDepth: Int = 2) -> URL? {
     let fm = FileManager.default
     guard let enumerator = fm.enumerator(
       at: dir,
-      includingPropertiesForKeys: [.contentModificationDateKey],
-      options: [.skipsHiddenFiles]
+      includingPropertiesForKeys: [.contentModificationDateKey, .isDirectoryKey],
+      options: [.skipsHiddenFiles, .skipsPackageDescendants]
     ) else { return nil }
 
     var best: (url: URL, date: Date)? = nil
-    for case let item as URL in enumerator where item.pathExtension.lowercased() == "zip" {
-      let date = (try? item.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+    for case let item as URL in enumerator {
+      let values = try? item.resourceValues(forKeys: [.contentModificationDateKey, .isDirectoryKey])
+      if values?.isDirectory == true {
+        if enumerator.level >= maxDepth {
+          enumerator.skipDescendants()
+        }
+        continue
+      }
+      guard item.pathExtension.lowercased() == "zip" else { continue }
+      let date = values?.contentModificationDate ?? .distantPast
       if best == nil || date > best!.date { best = (item, date) }
     }
     return best?.url
@@ -547,8 +562,10 @@ public enum VaultLoader {
   }
 
   public static func resolveRelativePath(baseDir: String, target: String) -> String {
-    var parts = baseDir.split(separator: "/").map(String.init)
-    for seg in target.split(separator: "/").map(String.init) {
+    let normBase = baseDir.replacingOccurrences(of: "\\", with: "/")
+    let normTarget = target.replacingOccurrences(of: "\\", with: "/")
+    var parts = normBase.split(separator: "/").map(String.init)
+    for seg in normTarget.split(separator: "/").map(String.init) {
       if seg == "." || seg.isEmpty { continue }
       if seg == ".." { if !parts.isEmpty { parts.removeLast() } } else { parts.append(seg) }
     }
@@ -618,11 +635,12 @@ public enum VaultLoader {
   ]
 
   public static func meaningfulTokens(from text: String) -> Set<String> {
+    let lowered = text.lowercased()
     let tokenizer = NLTokenizer(unit: .word)
-    tokenizer.string = text.lowercased()
+    tokenizer.string = lowered
     var result = Set<String>()
-    tokenizer.enumerateTokens(in: text.startIndex..<text.endIndex) { range, _ in
-      let token = String(text[range]).lowercased()
+    tokenizer.enumerateTokens(in: lowered.startIndex..<lowered.endIndex) { range, _ in
+      let token = String(lowered[range])
       if token.count >= 3, !stopWords.contains(token), token.rangeOfCharacter(from: .letters) != nil {
         result.insert(token)
       }
